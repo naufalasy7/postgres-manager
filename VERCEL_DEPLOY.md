@@ -52,4 +52,12 @@ Jika frontend di Vercel (`https://xxx.vercel.app`) memanggil API backend di serv
    SESSION_SAME_SITE=none
    SESSION_SECURE_COOKIE=true
    ```
-   *Jika backend masih HTTP biasa di IP lokal, disarankan mengakses melalui reverse proxy Nginx dengan domain HTTPS.*
+   *Jika backend masih HTTP biasa di IP lokal, disarankan mengakses melalui reverse proxy Nginx dengan domain HTTPS atau Cloudflare Tunnel (`bash tunnel.sh cloudflare`).*
+
+---
+
+## Catatan Fitur Ollama & Local LLM di Vercel
+
+- Frontend di Vercel berkomunikasi dengan backend Laravel melalui `VITE_API_URL` / `localStorage` (`pgm_backend_url`).
+- Backend Laravel yang meneruskan chat ke **Ollama** lokal (`http://127.0.0.1:11434`), sehingga port Ollama tidak perlu dibuka ke publik.
+- Pastikan setelah menambah/memperbarui kode frontend, Anda melakukan **Redeploy** di Vercel (otomatis via `git push` jika repo terhubung ke Vercel, atau manual via `vercel --prod`).

@@ -35,11 +35,14 @@ import {
   EyeOff,
   Server,
   Pencil,
-  Table2
+  Trash2,
+  Table2,
+  Bot
 } from 'lucide-react'
 import GitHubRepoManager from './components/GitHubRepoManager'
 import PlatformIntegrations from './components/PlatformIntegrations'
 import DatabaseExplorer from './components/DatabaseExplorer'
+import LocalLlmChat from './components/LocalLlmChat'
 
 export interface AuthUser {
   id: number
@@ -656,9 +659,15 @@ function Dashboard({
                       <span className="font-semibold text-slate-200">
                         {d.deployment.deploy_type === 'builtin_api'
                           ? 'Built-in PostgreSQL REST API & Explorer'
-                          : d.deployment.deploy_type === 'python_app'
+                          : String(d.deployment.deploy_type || '').startsWith('python_app')
                           ? 'Aplikasi Web Python / FastAPI'
-                          : d.deployment.deploy_type === 'script_runner'
+                          : String(d.deployment.deploy_type || '').startsWith('node_app')
+                          ? 'Aplikasi Web Node.js'
+                          : String(d.deployment.deploy_type || '').startsWith('php_app')
+                          ? 'Aplikasi Web PHP'
+                          : String(d.deployment.deploy_type || '').startsWith('static_web')
+                          ? 'Website Statis (HTML/JS)'
+                          : String(d.deployment.deploy_type || '').startsWith('script_runner')
                           ? 'Shell Script Runner'
                           : d.deployment.deploy_type || 'Auto Detect'}
                       </span>
@@ -695,7 +704,7 @@ function Dashboard({
                   ) : (
                     <button
                       disabled={deployBusy}
-                      onClick={() => handleDeploy(d.project.id)}
+                      onClick={() => handleDeploy(d.project.id, { deploy_type: 'auto' })}
                       className="flex items-center gap-2 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-slate-950 transition shadow-lg shadow-emerald-600/30 disabled:opacity-50"
                     >
                       <Rocket className="w-4 h-4" />
@@ -893,6 +902,41 @@ function Dashboard({
                   </div>
                 </div>
               </div>
+
+              {/* Notice when Built-in API is running but a real web app exists in repo */}
+              {d.deployment.deploy_type === 'builtin_api' &&
+                (() => {
+                  const recApp = (d.deployment.detected_configs || []).find(
+                    (c: any) => c.id !== 'builtin_api' && c.recommended
+                  )
+                  if (!recApp) return null
+                  return (
+                    <div className="mt-3 p-3 rounded-lg bg-amber-950/50 border border-amber-700/70 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3 relative z-10">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-semibold">
+                            Saat ini yang berjalan adalah Built-in Database API, padahal aplikasi web terdeteksi di repository:
+                          </p>
+                          <p className="text-[11px] text-amber-300/90 font-mono mt-0.5">{recApp.name}</p>
+                        </div>
+                      </div>
+                      <button
+                        disabled={deployBusy}
+                        onClick={() =>
+                          handleDeploy(d.project.id, {
+                            deploy_type: recApp.id,
+                            deploy_command: recApp.command,
+                            deploy_dir: recApp.dir
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shrink-0"
+                      >
+                        Deploy Aplikasi Web Sekarang
+                      </button>
+                    </div>
+                  )
+                })()}
 
               {/* Deployment Error Banner if any */}
               {d.deployment.deploy_error && (
@@ -1235,7 +1279,7 @@ function Dashboard({
                           </>
                         ) : (
                           <button
-                            onClick={() => handleDeploy(dep.project_id)}
+                            onClick={() => handleDeploy(dep.project_id, { deploy_type: 'auto' })}
                             className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-950 border border-slate-700 hover:border-emerald-700 text-emerald-300 text-xs font-medium"
                           >
                             <Rocket className="w-3 h-3" />
@@ -1512,6 +1556,9 @@ function Projects({
   const [deployLoading, setDeployLoading] = useState(false)
   const [deployLogs, setDeployLogs] = useState('')
   const [showDeployLogs, setShowDeployLogs] = useState(false)
+  const [editModal, setEditModal] = useState<any | null>(null)
+  const [editResult, setEditResult] = useState<any | null>(null)
+  const [deleteModal, setDeleteModal] = useState<any | null>(null)
 
   const load = () => api('/projects?search=' + encodeURIComponent(q)).then(setRows)
 
@@ -1629,6 +1676,73 @@ function Projects({
       setExecResult(res)
     } catch (err: any) {
       setExecResult({ status: 'error', message: err.message || 'Eksekusi gagal.' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openEditProject = (project: any) => {
+    setEditResult(null)
+    setEditModal({
+      id: project.id,
+      name: project.name || '',
+      slug: project.slug || '',
+      description: project.description || '',
+      db_name: project.db_name || '',
+      db_user: project.db_user || '',
+      backup_policy: project.backup_policy || 'none',
+      status: project.status || 'active',
+      repository: project.repository || '',
+      reset_password: false,
+      new_password: '',
+    })
+  }
+
+  const submitEditProject = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!editModal) return
+    try {
+      setBusy(true)
+      const payload: any = {
+        name: editModal.name.trim(),
+        slug: editModal.slug.trim(),
+        description: editModal.description || null,
+        db_name: editModal.db_name.trim(),
+        db_user: editModal.db_user.trim(),
+        backup_policy: editModal.backup_policy,
+        status: editModal.status,
+        repository: editModal.repository || null,
+        reset_password: !!editModal.reset_password,
+      }
+      if (editModal.new_password && editModal.new_password.trim() !== '') {
+        payload.new_password = editModal.new_password
+      }
+      const res = await api(`/projects/${editModal.id}`, 'PUT', payload)
+      load()
+      if (res.password_rotated && res.password) {
+        setEditResult(res)
+      } else {
+        setEditModal(null)
+      }
+    } catch (err: any) {
+      alert(err.message || 'Gagal memperbarui database & proyek.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitDeleteProject = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!deleteModal) return
+    try {
+      setBusy(true)
+      await api(`/projects/${deleteModal.project.id}/delete`, 'POST', {
+        drop_pg: deleteModal.dropPg,
+      })
+      setDeleteModal(null)
+      load()
+    } catch (err: any) {
+      alert(err.message || 'Gagal menghapus database & proyek.')
     } finally {
       setBusy(false)
     }
@@ -1782,6 +1896,24 @@ function Projects({
                             title="Ubah Repository"
                           >
                             Repo
+                          </button>
+
+                          <button
+                            onClick={() => openEditProject(r)}
+                            className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-blue-950 border border-slate-700 hover:border-blue-700 text-xs text-blue-300 font-medium"
+                            title="Edit nama proyek, database, user DB, atau reset password"
+                          >
+                            <Pencil className="w-3 h-3 text-blue-400" />
+                            <span>Edit</span>
+                          </button>
+
+                          <button
+                            onClick={() => setDeleteModal({ project: r, dropPg: true })}
+                            className="flex items-center gap-1 px-2.5 py-1 rounded bg-red-950/60 hover:bg-red-900 border border-red-800/80 text-xs text-red-300 font-medium"
+                            title="Hapus proyek & database"
+                          >
+                            <Trash2 className="w-3 h-3 text-red-400" />
+                            <span>Hapus</span>
                           </button>
                         </>
                       ) : r.is_operator ? (
@@ -2019,7 +2151,7 @@ function Projects({
                     ) : (
                       <button
                         disabled={deployLoading}
-                        onClick={() => triggerDeployInModal(deployModal.project.id)}
+                        onClick={() => triggerDeployInModal(deployModal.project.id, { deploy_type: 'auto' })}
                         className="flex items-center gap-1.5 px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-slate-950 shadow-md shadow-emerald-600/30"
                       >
                         <Rocket className="w-4 h-4" />
@@ -2171,6 +2303,242 @@ function Projects({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal: Edit Project & Database */}
+      {editModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+            {editResult ? (
+              <div className="space-y-3 text-sm">
+                <h3 className="font-bold text-emerald-400">Database & Proyek Diperbarui</h3>
+                <p className="text-xs text-amber-300">
+                  Password database baru telah dirotasi. Simpan kredensial ini sekarang — tidak akan ditampilkan lagi.
+                </p>
+                <pre className="rounded bg-slate-950 p-3 text-xs font-mono text-slate-200">{`db: ${editResult.db_name}\nuser: ${editResult.db_user}\npassword: ${editResult.password}`}</pre>
+                {editResult.database_url && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-slate-400 font-semibold">DATABASE_URL:</p>
+                    <pre className="rounded bg-slate-950 p-2 text-[10px] font-mono text-cyan-300 break-all select-all">
+                      {editResult.database_url}
+                    </pre>
+                  </div>
+                )}
+                <div className="flex justify-end pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditResult(null)
+                      setEditModal(null)
+                    }}
+                    className={btn + ' text-xs'}
+                  >
+                    Selesai
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={submitEditProject} className="space-y-3">
+                <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <Pencil className="w-4 h-4 text-blue-400" />
+                    <h3 className="font-bold text-base text-white">Edit Database & Proyek</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditModal(null)}
+                    className="text-slate-400 hover:text-white text-lg font-bold"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Nama Proyek</label>
+                    <input
+                      className={inp}
+                      value={editModal.name}
+                      onChange={e => setEditModal({ ...editModal, name: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Slug Proyek (a-z0-9-)</label>
+                    <input
+                      className={inp + ' font-mono'}
+                      value={editModal.slug}
+                      onChange={e => setEditModal({ ...editModal, slug: e.target.value })}
+                      pattern="^[a-z][a-z0-9-]{2,40}$"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="text-xs">
+                  <label className="block text-slate-400 mb-1">Deskripsi</label>
+                  <input
+                    className={inp}
+                    value={editModal.description}
+                    onChange={e => setEditModal({ ...editModal, description: e.target.value })}
+                    placeholder="Deskripsi opsional"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Nama Database PostgreSQL</label>
+                    <input
+                      className={inp + ' font-mono'}
+                      value={editModal.db_name}
+                      onChange={e => setEditModal({ ...editModal, db_name: e.target.value })}
+                      pattern="^[a-z][a-z0-9_]{2,40}$"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">User / Role PostgreSQL</label>
+                    <input
+                      className={inp + ' font-mono'}
+                      value={editModal.db_user}
+                      onChange={e => setEditModal({ ...editModal, db_user: e.target.value })}
+                      pattern="^[a-z][a-z0-9_]{2,40}$"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Status</label>
+                    <select
+                      className={inp}
+                      value={editModal.status}
+                      onChange={e => setEditModal({ ...editModal, status: e.target.value })}
+                    >
+                      <option value="active">active</option>
+                      <option value="archived">archived</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Kebijakan Backup</label>
+                    <select
+                      className={inp}
+                      value={editModal.backup_policy}
+                      onChange={e => setEditModal({ ...editModal, backup_policy: e.target.value })}
+                    >
+                      <option value="none">none</option>
+                      <option value="daily">daily</option>
+                      <option value="weekly">weekly</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Repository Git</label>
+                    <select
+                      className={inp}
+                      value={editModal.repository}
+                      onChange={e => setEditModal({ ...editModal, repository: e.target.value })}
+                    >
+                      <option value="">(Tanpa Repo)</option>
+                      {repos.map(rp => (
+                        <option key={rp.name} value={rp.name}>
+                          {rp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-slate-800 bg-slate-950/70 space-y-2 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer text-slate-200 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={editModal.reset_password}
+                      onChange={e => setEditModal({ ...editModal, reset_password: e.target.checked })}
+                      className="rounded border-slate-700 bg-slate-900 text-emerald-500"
+                    />
+                    <span>Rotasi / Ganti Password Role PostgreSQL</span>
+                  </label>
+                  {editModal.reset_password && (
+                    <div>
+                      <input
+                        type="text"
+                        className={inp + ' font-mono'}
+                        value={editModal.new_password}
+                        onChange={e => setEditModal({ ...editModal, new_password: e.target.value })}
+                        placeholder="Password baru (min 6 karakter, kosongkan untuk generate otomatis)"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setEditModal(null)}
+                    className="px-4 py-1.5 text-xs text-slate-400 hover:text-white"
+                  >
+                    Batal
+                  </button>
+                  <button disabled={busy} className={btn + ' text-xs'}>
+                    {busy ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Delete Project & Database Confirmation */}
+      {deleteModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={submitDeleteProject}
+            className="w-full max-w-md rounded-2xl border border-red-900/70 bg-slate-900 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5 text-red-400">
+              <Trash2 className="w-5 h-5" />
+              <h3 className="font-bold text-base">Hapus Database & Proyek?</h3>
+            </div>
+            <div className="text-xs text-slate-300 space-y-2">
+              <p>
+                Anda akan menghapus proyek <strong className="text-white">{deleteModal.project.name}</strong>{' '}
+                (<code className="font-mono text-emerald-400">{deleteModal.project.db_name}</code>).
+              </p>
+              <p className="text-slate-400">
+                Layanan deploy yang sedang berjalan akan dihentikan dan direktori workspace proyek akan dihapus.
+              </p>
+              <label className="flex items-start gap-2 p-3 rounded-xl border border-red-900/50 bg-red-950/30 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteModal.dropPg}
+                  onChange={e => setDeleteModal({ ...deleteModal, dropPg: e.target.checked })}
+                  className="mt-0.5 rounded border-red-800 bg-slate-950 text-red-500"
+                />
+                <span className="text-red-200">
+                  Hapus juga database <code className="font-mono font-bold">{deleteModal.project.db_name}</code> dan role{' '}
+                  <code className="font-mono font-bold">{deleteModal.project.db_user}</code> di PostgreSQL secara permanen (DROP DATABASE).
+                </span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setDeleteModal(null)}
+                className="px-4 py-1.5 text-xs text-slate-400 hover:text-white"
+              >
+                Batal
+              </button>
+              <button
+                disabled={busy}
+                className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold text-white disabled:opacity-50"
+              >
+                {busy ? 'Menghapus...' : 'Ya, Hapus Permanen'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -2933,6 +3301,7 @@ export default function App() {
             {navItem('proj', 'Proyek DB', <Database className="w-4 h-4" />)}
             {navItem('db', 'Tabel Database', <Table2 className="w-4 h-4" />)}
             {navItem('iot', 'Platform & IoT', <Radio className="w-4 h-4" />)}
+            {navItem('llm', 'Ollama & AI Chat', <Bot className="w-4 h-4" />)}
             {user.is_super_admin && navItem('audit', 'Audit Log', <ScrollText className="w-4 h-4" />)}
             {user.is_super_admin && navItem('users', 'Kelola Pengguna', <Users className="w-4 h-4" />)}
           </nav>
@@ -3028,6 +3397,14 @@ export default function App() {
             currentUser={user}
             initialProjectId={targetIotProjectId}
             onOpenDatabaseExplorer={handleOpenExplorerFromProject}
+          />
+        )}
+        {tab === 'llm' && (
+          <LocalLlmChat
+            api={api}
+            xsrf={xsrf}
+            apiBase={getApiBase()}
+            currentUser={user}
           />
         )}
         {tab === 'audit' && user.is_super_admin && (

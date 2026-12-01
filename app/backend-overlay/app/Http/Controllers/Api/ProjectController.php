@@ -20,6 +20,7 @@ class ProjectController extends Controller
                 'projects.slug',
                 'projects.description',
                 'projects.status',
+                'projects.backup_policy',
                 'projects.repository',
                 'projects.deploy_port',
                 'projects.deploy_status',
@@ -98,6 +99,92 @@ class ProjectController extends Controller
             return response()->json($svc->create($d), 201);
         } catch (\RuntimeException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
+        }
+    }
+
+    public function update(Request $r, int $id, ProvisioningService $svc)
+    {
+        $user = $r->user();
+        $project = DB::table('projects')->where('id', $id)->first();
+        if (!$project) {
+            abort(404, 'Proyek tidak ditemukan.');
+        }
+
+        if (!$user->isSuperAdmin() && $project->created_by != $user->id) {
+            abort(403, 'Akses ditolak: Hanya pemilik proyek atau Super Admin yang dapat mengedit proyek/database ini.');
+        }
+
+        if ($user->role === 'user') {
+            return response()->json(['message' => 'Role Operator tidak diizinkan mengubah proyek atau database.'], 403);
+        }
+
+        $res = config('pgmanager.reserved');
+        $d = $r->validate([
+            'name' => 'sometimes|required|string|max:100',
+            'slug' => ['sometimes', 'required', 'regex:/^[a-z][a-z0-9-]{2,40}$/', Rule::unique('projects', 'slug')->ignore($id)],
+            'description' => 'nullable|string|max:500',
+            'db_name' => ['sometimes', 'required', 'regex:/^[a-z][a-z0-9_]{2,40}$/', Rule::notIn($res)],
+            'db_user' => ['sometimes', 'required', 'regex:/^[a-z][a-z0-9_]{2,40}$/', Rule::notIn($res)],
+            'backup_policy' => 'sometimes|required|in:none,daily,weekly',
+            'status' => 'sometimes|required|in:active,archived',
+            'repository' => ['nullable', 'string', 'max:100', 'regex:/^[A-Za-z0-9_.\-]+$/'],
+            'reset_password' => 'nullable|boolean',
+            'new_password' => 'nullable|string|min:6|max:128',
+        ]);
+
+        $dbRow = DB::table('project_databases')->where('project_id', $id)->first();
+        if (!$dbRow) {
+            return response()->json(['message' => 'Metadata database proyek tidak ditemukan.'], 404);
+        }
+        $connRow = DB::table('database_connections')->where('project_id', $id)->first();
+
+        try {
+            $result = $svc->update($project, $dbRow, $connRow, $d);
+            Audit::log('project.update', $d['slug'] ?? $project->slug, 'ok', [
+                'db_name' => $result['db_name'],
+                'db_user' => $result['db_user'],
+                'password_rotated' => $result['password_rotated'] ?? false,
+            ]);
+            return response()->json($result);
+        } catch (\Throwable $e) {
+            Audit::log('project.update', $project->slug, 'failed', ['error' => $e->getMessage()]);
+            return response()->json(['message' => 'Gagal memperbarui database: ' . $e->getMessage()], 422);
+        }
+    }
+
+    public function destroy(Request $r, int $id, ProvisioningService $svc)
+    {
+        $user = $r->user();
+        $project = DB::table('projects')->where('id', $id)->first();
+        if (!$project) {
+            abort(404, 'Proyek tidak ditemukan.');
+        }
+
+        if (!$user->isSuperAdmin() && $project->created_by != $user->id) {
+            abort(403, 'Akses ditolak: Hanya pemilik proyek atau Super Admin yang dapat menghapus proyek/database ini.');
+        }
+
+        if ($user->role === 'user') {
+            return response()->json(['message' => 'Role Operator tidak memiliki izin menghapus database.'], 403);
+        }
+
+        $dropPg = $r->has('drop_pg') ? $r->boolean('drop_pg') : true;
+        $dbRow = DB::table('project_databases')->where('project_id', $id)->first();
+
+        try {
+            app(\App\Services\DeploymentService::class)->stop($id);
+        } catch (\Throwable) {
+        }
+
+        try {
+            $result = $svc->delete($project, $dbRow, $dropPg);
+            Audit::log('project.delete', $project->slug, 'ok', $result);
+            return response()->json(array_merge([
+                'message' => "Proyek '{$project->name}' berhasil dihapus.",
+            ], $result));
+        } catch (\Throwable $e) {
+            Audit::log('project.delete', $project->slug, 'failed', ['error' => $e->getMessage()]);
+            return response()->json(['message' => 'Gagal menghapus database: ' . $e->getMessage()], 422);
         }
     }
 

@@ -1,7 +1,7 @@
 <?php
 namespace App\Services;
 use PDO;
-use Illuminate\Support\Facades\{DB, Crypt};
+use Illuminate\Support\Facades\{DB, Crypt, File};
 
 class ProvisioningService {
     public function admin(string $db = 'postgres', ?string $user = null, ?string $pass = null): PDO {
@@ -182,5 +182,189 @@ class ProvisioningService {
             Audit::log('project.create', $slug, 'failed', ['error' => $e->getMessage(), 'rollback' => $report]);
             throw new \RuntimeException($e->getMessage().' | state: '.(implode('; ', $report) ?: 'tidak ada perubahan'));
         }
+    }
+
+    /** Perbarui metadata proyek, nama database/role PostgreSQL, atau rotasi password. */
+    public function update(object $project, object $dbRow, ?object $connRow, array $d): array {
+        $oldDb = $dbRow->db_name;
+        $oldUser = $dbRow->db_user;
+        $newDb = $d['db_name'] ?? $oldDb;
+        $newUser = $d['db_user'] ?? $oldUser;
+        $oldRepo = $project->repository;
+        $newRepo = array_key_exists('repository', $d) ? ($d['repository'] ?: null) : $oldRepo;
+
+        $rotatePass = !empty($d['reset_password']) || (!empty($d['new_password']) && trim((string)$d['new_password']) !== '');
+        $newPass = null;
+
+        if ($newDb !== $oldDb || $newUser !== $oldUser || $rotatePass) {
+            $pdo = $this->admin();
+
+            if ($newDb !== $oldDb) {
+                $q = $pdo->prepare('SELECT 1 FROM pg_database WHERE datname=?');
+                $q->execute([$newDb]);
+                if ($q->fetch()) {
+                    throw new \RuntimeException("Database '$newDb' sudah ada di PostgreSQL.");
+                }
+                try { $pdo->exec('GRANT ' . Pg::id($oldUser) . ' TO CURRENT_USER'); } catch (\Throwable) {}
+                try {
+                    $term = $pdo->prepare('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=? AND pid <> pg_backend_pid()');
+                    $term->execute([$oldDb]);
+                } catch (\Throwable) {}
+                $pdo->exec('ALTER DATABASE ' . Pg::id($oldDb) . ' RENAME TO ' . Pg::id($newDb));
+            }
+
+            if ($newUser !== $oldUser) {
+                $q = $pdo->prepare('SELECT 1 FROM pg_roles WHERE rolname=?');
+                $q->execute([$newUser]);
+                if ($q->fetch()) {
+                    throw new \RuntimeException("Role '$newUser' sudah ada di PostgreSQL.");
+                }
+                try { $pdo->exec('GRANT ' . Pg::id($oldUser) . ' TO CURRENT_USER'); } catch (\Throwable) {}
+                $pdo->exec('ALTER ROLE ' . Pg::id($oldUser) . ' RENAME TO ' . Pg::id($newUser));
+            }
+
+            if ($rotatePass) {
+                $newPass = !empty($d['new_password']) ? (string)$d['new_password'] : bin2hex(random_bytes(16));
+                $pdo->exec('ALTER ROLE ' . Pg::id($newUser) . ' WITH PASSWORD ' . $pdo->quote($newPass));
+            }
+        }
+
+        $plainPass = $newPass;
+        if ($plainPass === null && $connRow && !empty($connRow->password_encrypted)) {
+            try {
+                $plainPass = Crypt::decryptString($connRow->password_encrypted);
+            } catch (\Throwable) {}
+        }
+
+        $host = $connRow->host ?? config('pgmanager.host');
+        $port = $connRow->port ?? config('pgmanager.port');
+
+        DB::transaction(function () use ($project, $d, $newDb, $newUser, $newRepo, $newPass) {
+            DB::table('projects')->where('id', $project->id)->update([
+                'name' => $d['name'] ?? $project->name,
+                'slug' => $d['slug'] ?? $project->slug,
+                'description' => array_key_exists('description', $d) ? $d['description'] : $project->description,
+                'backup_policy' => $d['backup_policy'] ?? $project->backup_policy,
+                'status' => $d['status'] ?? $project->status,
+                'repository' => $newRepo,
+                'updated_at' => now(),
+            ]);
+
+            DB::table('project_databases')->where('project_id', $project->id)->update([
+                'db_name' => $newDb,
+                'db_user' => $newUser,
+                'updated_at' => now(),
+            ]);
+
+            $connUpdate = [
+                'db_name' => $newDb,
+                'username' => $newUser,
+                'updated_at' => now(),
+            ];
+            if ($newPass !== null) {
+                $connUpdate['password_encrypted'] = Crypt::encryptString($newPass);
+            }
+            DB::table('database_connections')->where('project_id', $project->id)->update($connUpdate);
+
+            DB::table('database_operations')->insert([
+                'project_id' => $project->id,
+                'operation' => 'update',
+                'status' => 'ok',
+                'details' => json_encode([
+                    'db_name' => $newDb,
+                    'db_user' => $newUser,
+                    'password_rotated' => $newPass !== null,
+                ]),
+                'user_id' => auth()->id(),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        });
+
+        // Perbarui file config/.env di workspace proyek
+        if (!empty($project->directory) && is_dir($project->directory . '/config') && $plainPass !== null) {
+            $env = "DB_HOST={$host}\nDB_PORT={$port}\nDB_DATABASE={$newDb}\nDB_USERNAME={$newUser}\nDB_PASSWORD={$plainPass}\n";
+            @file_put_contents($project->directory . '/config/.env', $env);
+            @chmod($project->directory . '/config/.env', 0600);
+        }
+
+        // Auto-sync .env ke repository terhubung jika berubah atau baru dihubungkan
+        $syncedFiles = [];
+        if (!empty($newRepo) && $plainPass !== null && ($newRepo !== $oldRepo || $newDb !== $oldDb || $newUser !== $oldUser || $newPass !== null)) {
+            try {
+                $syncedFiles = app(RepoEnvSyncService::class)->sync($newRepo, [
+                    'host' => $host,
+                    'port' => $port,
+                    'db_name' => $newDb,
+                    'db_user' => $newUser,
+                    'password' => $plainPass,
+                ]);
+            } catch (\Throwable) {}
+        }
+
+        $res = [
+            'message' => "Database & proyek '{$newDb}' berhasil diperbarui.",
+            'project_id' => $project->id,
+            'db_name' => $newDb,
+            'db_user' => $newUser,
+            'repository' => $newRepo,
+            'synced_files' => $syncedFiles,
+            'password_rotated' => $newPass !== null,
+        ];
+        if ($newPass !== null) {
+            $res['password'] = $newPass;
+            $res['database_url'] = 'postgresql://' . rawurlencode($newUser) . ':' . rawurlencode($newPass) . "@{$host}:{$port}/{$newDb}?schema=public&sslmode=disable";
+        }
+        return $res;
+    }
+
+    /** Hapus proyek dari master DB, hentikan proses terkait, hapus workspace, dan DROP database/role PostgreSQL. */
+    public function delete(object $project, ?object $dbRow, bool $dropPg = true): array {
+        $dbName = $dbRow->db_name ?? null;
+        $dbUser = $dbRow->db_user ?? null;
+
+        if ($dropPg && $dbName) {
+            $pdo = $this->admin();
+            if ($dbUser) {
+                try { $pdo->exec('GRANT ' . Pg::id($dbUser) . ' TO CURRENT_USER'); } catch (\Throwable) {}
+            }
+            try {
+                $term = $pdo->prepare('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=? AND pid <> pg_backend_pid()');
+                $term->execute([$dbName]);
+            } catch (\Throwable) {}
+
+            try {
+                $pdo->exec('DROP DATABASE IF EXISTS ' . Pg::id($dbName) . ' WITH (FORCE)');
+            } catch (\Throwable $e) {
+                $pdo->exec('DROP DATABASE IF EXISTS ' . Pg::id($dbName));
+            }
+
+            if ($dbUser) {
+                try {
+                    $pdo->exec('DROP ROLE IF EXISTS ' . Pg::id($dbUser));
+                } catch (\Throwable) {
+                    // Role mungkin masih dipakai objek eksternal lain; abaikan jika gagal
+                }
+            }
+        }
+
+        // Hapus direktori workspace proyek dengan pengaman agar selalu berada di dalam /projects
+        $root = rtrim(config('pgmanager.root') ?: base_path('../../'), '/');
+        $projectsBase = realpath($root . '/projects');
+        $projDir = !empty($project->directory) ? realpath($project->directory) : false;
+        if ($projectsBase && $projDir && $projDir !== $projectsBase && str_starts_with($projDir, $projectsBase . DIRECTORY_SEPARATOR)) {
+            File::deleteDirectory($projDir);
+        }
+
+        DB::transaction(function () use ($project) {
+            DB::table('projects')->where('id', $project->id)->delete();
+        });
+
+        return [
+            'deleted' => true,
+            'dropped_pg' => $dropPg && (bool)$dbName,
+            'db_name' => $dbName,
+            'db_user' => $dbUser,
+        ];
     }
 }

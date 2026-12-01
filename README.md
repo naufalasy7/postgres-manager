@@ -19,7 +19,8 @@ Dashboard web (Laravel 11 + React/TypeScript/Vite/Tailwind) untuk mengelola bany
 | RBAC 3 level: Super Admin, Admin Terbatas (workspace mandiri), Operator (read-only) | ✅ Ada |
 | Database Explorer per proyek: lihat tabel & tipe data, generate tabel, edit/rename/hapus kolom, CRUD baris, unduh CSV / ZIP seluruh DB | ✅ Ada |
 | Konektor platform IoT: Blynk (token/URL), Zenoh (REST/TCP), MQTT (broker/topic) + webhook telemetri | ✅ Ada |
-| Edit proyek, hapus proyek dengan safeguard | ⏳ Belum |
+| Ollama & Local LLM Chatbot: streaming chat, manajemen model (`qwen2.5:1.5b`, pull/hapus/start daemon), konteks skema DB & uji query SQL read-only | ✅ Ada |
+| Edit proyek, hapus proyek dengan safeguard | ✅ Ada |
 | SQL editor bebas (di luar skrip repo) | ⏳ Belum |
 | Konfigurasi PostgreSQL (ALTER SYSTEM) | ⏳ Belum |
 | Manajemen user/role DB | ⏳ Belum |
@@ -116,6 +117,12 @@ Dibuat otomatis oleh `run.sh` (`/etc/nginx/sites-available/postgres-manager`). B
    - **Ekspor**: unduh satu tabel sebagai CSV atau seluruh database sebagai ZIP berisi CSV.
    - Operator (`user`) hanya bisa melihat & mengunduh; pembuatan/perubahan dikunci untuk Admin Terbatas & Super Admin.
 9. **Platform & IoT**: hubungkan database proyek ke Blynk, Zenoh (Zenoh-Pico/REST), atau MQTT memakai URL/token/topic. Tersedia uji koneksi, sinkronisasi manual, worker background, log real-time, dan webhook publik untuk menerima telemetri.
+10. **Ollama & AI Chat (Local LLM)**: buka tab **Ollama & AI Chat** di sidebar:
+    - **Streaming Chat Real-Time**: terhubung ke server Ollama lokal (default `http://127.0.0.1:11434`, mendukung model ringan seperti `qwen2.5:1.5b`) via Server-Sent Events (SSE).
+    - **Konteks Skema Database Proyek**: pilih proyek DB di toolbar agar LLM otomatis memahami daftar tabel, kolom, dan tipe data PostgreSQL Anda.
+    - **Eksekusi SQL Read-Only Aman**: setiap blok kode ```` ```sql ```` dari jawaban LLM dilengkapi tombol **Jalankan (Read-Only)** (`SELECT` / `WITH` / `EXPLAIN`, timeout 5 detik, dibatasi 100 baris).
+    - **Manajemen Model & Server**: nyalakan daemon Ollama dari UI, unduh model baru (`ollama pull` dengan progress bar), lihat detail, hapus model, dan ubah endpoint/model default.
+    - Lihat panduan lengkap di [OLLAMA_LLM_GUIDE.md](OLLAMA_LLM_GUIDE.md).
 
 ## 7. Pengembangan lokal
 ```bash
@@ -126,4 +133,4 @@ cd app/frontend && npm run dev           # :5173, proxy /api → :8000
 ## 8. Roadmap
 ~~Explorer read-only~~ (✅ Database Explorer + visual table builder) → SQL editor (default read-only) → config PostgreSQL → role/user → restore + verifikasi → backup terjadwal → hapus proyek bersafeguard.
 
-Lihat `SECURITY.md` dan `TROUBLESHOOTING.md`.
+Lihat `SECURITY.md`, `TROUBLESHOOTING.md`, `VERCEL_DEPLOY.md`, `TUNNEL_SETUP.md`, dan `OLLAMA_LLM_GUIDE.md`.

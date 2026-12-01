@@ -107,103 +107,259 @@ class DeploymentService
         $repoName = $project->repository ?? null;
         $repoDir = $repoName ? "{$this->root}/repositories/{$repoName}" : null;
 
-        // Option 1: Built-in High Performance Database REST API & Web Explorer
+        $appConfigs = [];
+
+        // Inspect Repository if linked (supports root and nested ZIP-extracted folders)
+        if ($repoDir && is_dir($repoDir)) {
+            $found = $this->scanRepoLaunchables($repoDir, 6);
+
+            // 1. Python Web / API Apps
+            foreach ($found['python'] as $idx => $py) {
+                $relPath = $py['rel'];
+                $workDir = $py['dir'];
+                $file = basename($relPath);
+                $stem = pathinfo($file, PATHINFO_FILENAME);
+                $content = @file_get_contents($py['full'], false, null, 0, 65536) ?: '';
+                $reqText = (@file_get_contents($workDir . '/requirements.txt') ?: '')
+                    . "\n" . (@file_get_contents(dirname($workDir) . '/requirements.txt') ?: '');
+                $isAsgi = (bool)preg_match('/\b(FastAPI|Starlette|Litestar|uvicorn)\b/i', $content)
+                    || (bool)preg_match('/\b(fastapi|uvicorn|starlette)\b/i', $reqText);
+                $isDjango = ($file === 'manage.py');
+
+                $pyEnv = $this->resolvePythonEnv($workDir, $repoDir);
+                $prefix = $pyEnv['prefix'];
+                $pyBin = $pyEnv['python'];
+
+                if ($isAsgi) {
+                    $cmd = "{$prefix}{$pyBin} -m uvicorn {$stem}:app --host 0.0.0.0 --port {PORT}";
+                } elseif ($isDjango) {
+                    $cmd = "{$prefix}{$pyBin} manage.py runserver 0.0.0.0:{PORT}";
+                } else {
+                    $cmd = "{$prefix}{$pyBin} {$file}";
+                }
+
+                $appConfigs[] = [
+                    'id' => $idx === 0 ? 'python_app' : 'python_app_' . ($idx + 1),
+                    'name' => "Python Web / API App ({$relPath})",
+                    'command' => trim($cmd),
+                    'dir' => $workDir,
+                    'description' => "Aplikasi Python / Web yang terdeteksi di {$relPath}.",
+                    'recommended' => ($idx === 0),
+                ];
+            }
+
+            // 2. Node.js Web Apps (package.json)
+            foreach ($found['node'] as $idx => $pkg) {
+                $relPath = $pkg['rel'];
+                $workDir = $pkg['dir'];
+                $json = @json_decode((string)@file_get_contents($pkg['full']), true);
+                $scripts = is_array($json['scripts'] ?? null) ? $json['scripts'] : [];
+
+                if (!empty($scripts['start'])) {
+                    $cmd = 'npm start';
+                } elseif (!empty($scripts['preview'])) {
+                    $cmd = 'npm run preview -- --host 0.0.0.0 --port {PORT}';
+                } elseif (!empty($scripts['dev'])) {
+                    $cmd = 'npm run dev -- --host 0.0.0.0 --port {PORT}';
+                } else {
+                    continue;
+                }
+
+                $hasRec = !empty(array_filter($appConfigs, fn($c) => !empty($c['recommended'])));
+                $appConfigs[] = [
+                    'id' => $idx === 0 ? 'node_app' : 'node_app_' . ($idx + 1),
+                    'name' => "Node.js Web App ({$relPath})",
+                    'command' => $cmd,
+                    'dir' => $workDir,
+                    'description' => "Aplikasi Node.js yang terdeteksi di {$relPath}.",
+                    'recommended' => !$hasRec && ($idx === 0),
+                ];
+            }
+
+            // 3. PHP Web Apps (public/index.php or index.php)
+            foreach ($found['php'] as $idx => $phpEntry) {
+                $relPath = $phpEntry['rel'];
+                $workDir = $phpEntry['dir'];
+                $hasRec = !empty(array_filter($appConfigs, fn($c) => !empty($c['recommended'])));
+                $appConfigs[] = [
+                    'id' => $idx === 0 ? 'php_app' : 'php_app_' . ($idx + 1),
+                    'name' => "PHP Web App ({$relPath})",
+                    'command' => 'php -S 0.0.0.0:{PORT}',
+                    'dir' => $workDir,
+                    'description' => "Aplikasi web PHP yang terdeteksi di {$relPath}.",
+                    'recommended' => !$hasRec && ($idx === 0),
+                ];
+            }
+
+            // 4. Static Web Frontend (index.html)
+            foreach ($found['static'] as $idx => $html) {
+                $relPath = $html['rel'];
+                $workDir = $html['dir'];
+                $hasRec = !empty(array_filter($appConfigs, fn($c) => !empty($c['recommended'])));
+                $appConfigs[] = [
+                    'id' => $idx === 0 ? 'static_web' : 'static_web_' . ($idx + 1),
+                    'name' => "Static Web Frontend ({$relPath})",
+                    'command' => 'python3 -m http.server {PORT} --bind 0.0.0.0',
+                    'dir' => $workDir,
+                    'description' => "Website statis HTML/JS yang terdeteksi di {$relPath}.",
+                    'recommended' => !$hasRec && ($idx === 0),
+                ];
+            }
+
+            // 5. Shell Script Runners (run.sh / deploy.sh / start.sh)
+            foreach ($found['scripts'] as $idx => $sh) {
+                $relPath = $sh['rel'];
+                $workDir = $sh['dir'];
+                $file = basename($relPath);
+                $appConfigs[] = [
+                    'id' => $idx === 0 ? 'script_runner' : 'script_runner_' . ($idx + 1),
+                    'name' => "Shell Script Runner ({$relPath})",
+                    'command' => "bash {$file} start 2>/dev/null || bash {$file}",
+                    'dir' => $workDir,
+                    'description' => "Skrip peluncur yang terdeteksi di repository: {$relPath}.",
+                    'recommended' => false,
+                ];
+            }
+        }
+
+        // Built-in PostgreSQL REST API & Web Explorer (recommended only when no repo app was detected)
         $builtinScript = "{$this->root}/app/backend/deploy-runners/db_api_server.php";
         if (!file_exists($builtinScript)) {
             $builtinScript = "{$this->root}/app/backend-overlay/deploy-runners/db_api_server.php";
         }
+        $hasAppRec = !empty(array_filter($appConfigs, fn($c) => !empty($c['recommended'])));
         $options[] = [
             'id' => 'builtin_api',
             'name' => 'Built-in PostgreSQL REST API & Database Explorer',
             'command' => "php -S 0.0.0.0:{PORT} {$builtinScript}",
             'dir' => !empty($project->directory) ? $project->directory : "{$this->root}/projects/{$project->slug}",
             'description' => 'Layanan RESTful API otomatis (GET/POST/PUT/DELETE) dan web browser penjelajah data langsung untuk database ini tanpa konfigurasi tambahan.',
-            'recommended' => empty($repoDir) || !is_dir($repoDir),
+            'recommended' => !$hasAppRec,
         ];
 
-        // Inspect Repository if linked
-        if ($repoDir && is_dir($repoDir)) {
-            // Check for Python / FastAPI / Uvicorn
-            $pyFiles = [
-                'smartroom-pi/backend/main.py' => 'smartroom-pi/backend',
-                'backend/main.py' => 'backend',
-                'main.py' => '.',
-                'app.py' => '.',
-                'server.py' => '.',
-            ];
+        return array_merge($options, $appConfigs);
+    }
 
-            foreach ($pyFiles as $file => $relDir) {
-                if (file_exists("{$repoDir}/{$file}")) {
-                    $workDir = "{$repoDir}/{$relDir}";
-                    $venvPython = null;
-                    // Check venv locations
-                    $searchVenvs = [
-                        "{$repoDir}/smartroom-pi/smartroom-pi/.venv/bin/uvicorn",
-                        "{$repoDir}/smartroom-pi/.venv/bin/uvicorn",
-                        "{$repoDir}/.venv/bin/uvicorn",
-                        dirname($this->root) . "/Database/tubes_semester5/smartroom-pi/smartroom-pi/.venv/bin/uvicorn",
-                        dirname($this->root) . "/.venv/bin/uvicorn",
-                    ];
-                    foreach ($searchVenvs as $v) {
-                        if (file_exists($v)) {
-                            $venvPython = $v;
-                            break;
-                        }
+    /**
+     * Recursively scan repository for web/API entrypoints (handles nested ZIP extractions).
+     */
+    protected function scanRepoLaunchables(string $repoDir, int $maxDepth = 6): array
+    {
+        $python = [];
+        $node = [];
+        $php = [];
+        $static = [];
+        $scripts = [];
+
+        $skipDirs = ['.git', 'node_modules', '.venv', 'venv', '__pycache__', 'vendor', 'logs', 'database', 'firmware', 'run', 'backups', 'exports'];
+        $pyPriority = ['main.py' => 1, 'app.py' => 2, 'server.py' => 3, 'asgi.py' => 4, 'wsgi.py' => 5, 'manage.py' => 6];
+        $shPriority = ['run.sh' => 1, 'start.sh' => 2, 'deploy.sh' => 3];
+
+        $walk = function (string $dir, int $depth) use (&$walk, $repoDir, $maxDepth, $skipDirs, $pyPriority, $shPriority, &$python, &$node, &$php, &$static, &$scripts) {
+            if ($depth > $maxDepth) {
+                return;
+            }
+            $items = @scandir($dir);
+            if (!$items) {
+                return;
+            }
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $full = $dir . '/' . $item;
+                $rel = ltrim(substr($full, strlen($repoDir)), '/');
+                if (is_dir($full) && !is_link($full)) {
+                    if (!in_array($item, $skipDirs, true)) {
+                        $walk($full, $depth + 1);
                     }
-
-                    $cmd = $venvPython 
-                        ? "{$venvPython} main:app --host 0.0.0.0 --port {PORT}"
-                        : "python3 -m uvicorn main:app --host 0.0.0.0 --port {PORT} 2>/dev/null || python3 main.py";
-
-                    $options[] = [
-                        'id' => 'python_app',
-                        'name' => "Python Web / API App ({$file})",
-                        'command' => $cmd,
-                        'dir' => $workDir,
-                        'description' => "Aplikasi Python / FastAPI yang terdeteksi di {$file}.",
-                        'recommended' => true,
-                    ];
-                    break;
+                    continue;
+                }
+                if (!is_file($full)) {
+                    continue;
+                }
+                if (isset($pyPriority[$item])) {
+                    $python[] = ['full' => $full, 'rel' => $rel, 'dir' => $dir, 'depth' => $depth, 'prio' => $pyPriority[$item]];
+                } elseif ($item === 'package.json') {
+                    $node[] = ['full' => $full, 'rel' => $rel, 'dir' => $dir, 'depth' => $depth, 'prio' => 1];
+                } elseif ($item === 'index.php') {
+                    $prio = (basename($dir) === 'public') ? 1 : 2;
+                    $php[] = ['full' => $full, 'rel' => $rel, 'dir' => $dir, 'depth' => $depth, 'prio' => $prio];
+                } elseif ($item === 'index.html') {
+                    $prio = (basename($dir) === 'dist' || basename($dir) === 'public' || basename($dir) === 'frontend') ? 1 : 2;
+                    $static[] = ['full' => $full, 'rel' => $rel, 'dir' => $dir, 'depth' => $depth, 'prio' => $prio];
+                } elseif (isset($shPriority[$item])) {
+                    $scripts[] = ['full' => $full, 'rel' => $rel, 'dir' => $dir, 'depth' => $depth, 'prio' => $shPriority[$item]];
                 }
             }
+        };
 
-            // Check for bash run.sh
-            $shFiles = [
-                'smartroom-pi/smartroom-pi/run.sh' => 'smartroom-pi/smartroom-pi',
-                'smartroom-pi/run.sh' => 'smartroom-pi',
-                'run.sh' => '.',
-                'deploy.sh' => '.',
-                'start.sh' => '.',
-            ];
+        $walk($repoDir, 0);
 
-            foreach ($shFiles as $file => $relDir) {
-                if (file_exists("{$repoDir}/{$file}")) {
-                    $options[] = [
-                        'id' => 'script_runner',
-                        'name' => "Shell Script Runner ({$file})",
-                        'command' => "bash {$file} start 2>/dev/null || bash {$file}",
-                        'dir' => "{$repoDir}/{$relDir}",
-                        'description' => "Skrip peluncur otomatis yang terdeteksi di repository: {$file}.",
-                        'recommended' => false,
-                    ];
-                    break;
+        $sorter = fn($a, $b) => ($a['prio'] <=> $b['prio']) ?: ($a['depth'] <=> $b['depth']) ?: strcmp($a['rel'], $b['rel']);
+        usort($python, $sorter);
+        usort($node, $sorter);
+        usort($php, $sorter);
+        usort($static, $sorter);
+        usort($scripts, $sorter);
+
+        return [
+            'python' => array_slice($python, 0, 3),
+            'node' => array_slice($node, 0, 2),
+            'php' => array_slice($php, 0, 2),
+            'static' => array_slice($static, 0, 2),
+            'scripts' => array_slice($scripts, 0, 2),
+        ];
+    }
+
+    /**
+     * Resolve Python interpreter and PYTHONPATH (supports ZIP-extracted .venv where symlinks/exec bits were stripped).
+     */
+    protected function resolvePythonEnv(string $workDir, string $repoDir): array
+    {
+        $candidates = [];
+        $cur = $workDir;
+        $realRepo = realpath($repoDir) ?: $repoDir;
+        for ($i = 0; $i < 8; $i++) {
+            $candidates[] = "{$cur}/.venv";
+            $candidates[] = "{$cur}/venv";
+            if ($cur === $realRepo || $cur === $repoDir || $cur === '/' || $cur === '.') {
+                break;
+            }
+            $parent = dirname($cur);
+            if ($parent === $cur) {
+                break;
+            }
+            $cur = $parent;
+        }
+        $candidates[] = dirname($this->root) . '/Database/tubes_semester5/smartroom-pi/smartroom-pi/.venv';
+        $candidates[] = dirname($this->root) . '/.venv';
+
+        foreach (array_unique($candidates) as $venv) {
+            if (!is_dir($venv)) {
+                continue;
+            }
+            $pyBin = "{$venv}/bin/python3";
+            if (is_file($pyBin) && is_executable($pyBin)) {
+                $ok = trim((string)@shell_exec(escapeshellarg($pyBin) . " -c 'import uvicorn' 2>/dev/null && echo OK"));
+                if ($ok === 'OK') {
+                    return ['python' => $pyBin, 'prefix' => ''];
                 }
             }
-
-            // Check for Node.js package.json
-            if (file_exists("{$repoDir}/package.json")) {
-                $options[] = [
-                    'id' => 'node_app',
-                    'name' => 'Node.js Web App (package.json)',
-                    'command' => 'npm start',
-                    'dir' => $repoDir,
-                    'description' => 'Aplikasi Node.js / Express yang terdeteksi di repository.',
-                    'recommended' => false,
-                ];
+            // ZIP-extracted .venv: bin/python3 symlink may have lost exec bit, use system python3 + site-packages
+            $sitePkgs = glob("{$venv}/lib/python*/site-packages", GLOB_ONLYDIR) ?: [];
+            if (!empty($sitePkgs)) {
+                $sp = $sitePkgs[0];
+                $sysPy = trim((string)@shell_exec('command -v python3 2>/dev/null')) ?: 'python3';
+                $ok = trim((string)@shell_exec('env PYTHONPATH=' . escapeshellarg($sp) . ' ' . escapeshellarg($sysPy) . " -c 'import uvicorn' 2>/dev/null && echo OK"));
+                if ($ok === 'OK') {
+                    return ['python' => $sysPy, 'prefix' => 'env PYTHONPATH=' . escapeshellarg($sp) . ' '];
+                }
             }
         }
 
-        return $options;
+        $sysPy = trim((string)@shell_exec('command -v python3 2>/dev/null')) ?: 'python3';
+        return ['python' => $sysPy, 'prefix' => ''];
     }
 
     /**
@@ -337,12 +493,17 @@ class DeploymentService
         $command = trim((string)($options['deploy_command'] ?? $project->deploy_command ?? ''));
         $workDir = trim((string)($options['deploy_dir'] ?? $project->deploy_dir ?? ''));
 
-        // If no explicit command, auto-detect
-        if (empty($command) || $deployType === 'auto') {
+        $shouldAutoDetect = empty($command) || $deployType === 'auto' || !empty($options['auto_detect']);
+        // If previously defaulted to builtin_api and user triggers generic Deploy/Restart after uploading repo files, upgrade to detected web app
+        if (!$shouldAutoDetect && empty($options['deploy_type']) && $deployType === 'builtin_api' && !empty($project->repository)) {
+            $shouldAutoDetect = true;
+        }
+
+        if ($shouldAutoDetect) {
             $configs = $this->detectLaunchConfig($project);
             $chosen = null;
             foreach ($configs as $cfg) {
-                if ($cfg['recommended']) {
+                if (!empty($cfg['recommended'])) {
                     $chosen = $cfg;
                     break;
                 }
@@ -417,21 +578,6 @@ class DeploymentService
                     'password' => $dbPassword,
                 ]);
             } catch (\Throwable $e) {}
-
-            $repoDir = "{$this->root}/repositories/{$project->repository}";
-            $repoConfigEnv = "{$repoDir}/smartroom-pi/smartroom-pi/config.env";
-            if (file_exists($repoConfigEnv)) {
-                // Keep HTTP_PORT and DB details aligned
-                $cfg = @file_get_contents($repoConfigEnv);
-                if ($cfg) {
-                    $cfg = preg_replace('/^HTTP_PORT=.*/m', "HTTP_PORT={$port}", $cfg);
-                    $cfg = preg_replace('/^DB_PORT=.*/m', "DB_PORT={$project->port}", $cfg);
-                    $cfg = preg_replace('/^DB_NAME=.*/m', "DB_NAME={$project->db_name}", $cfg);
-                    $cfg = preg_replace('/^DB_USER=.*/m', "DB_USER={$project->db_user}", $cfg);
-                    $cfg = preg_replace('/^DB_PASSWORD=.*/m', "DB_PASSWORD={$dbPassword}", $cfg);
-                    @file_put_contents($repoConfigEnv, $cfg);
-                }
-            }
         }
 
         // Generate shell launcher script for isolated and safe execution

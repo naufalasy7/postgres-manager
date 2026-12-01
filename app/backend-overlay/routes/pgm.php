@@ -8,7 +8,8 @@ use App\Http\Controllers\Api\{
     DeploymentController,
     UserController,
     IntegrationController,
-    TableController
+    TableController,
+    LlmController
 };
 use App\Http\Middleware\{EnsureAdmin, EnsureSuperAdmin};
 use Illuminate\Support\Facades\Route;
@@ -26,6 +27,9 @@ Route::prefix('api')->group(function () {
         Route::get('dashboard', DashboardController::class);
         Route::get('projects', [ProjectController::class, 'index']);
         Route::post('projects', [ProjectController::class, 'store']);
+        Route::put('projects/{id}', [ProjectController::class, 'update']);
+        Route::match(['delete', 'post'], 'projects/{id}/delete', [ProjectController::class, 'destroy']);
+        Route::delete('projects/{id}', [ProjectController::class, 'destroy']);
         Route::post('projects/{id}/archive', [ProjectController::class, 'archive']);
         Route::post('projects/{id}/link-repo', [ProjectController::class, 'linkRepo']);
         Route::post('projects/{id}/execute-script', [ProjectController::class, 'executeScript']);
@@ -37,14 +41,18 @@ Route::prefix('api')->group(function () {
         // Git-like Repositories API
         Route::get('repositories', [RepositoryController::class, 'index']);
         Route::post('repositories', [RepositoryController::class, 'store']);
+        Route::match(['delete', 'post'], 'repositories/{repo}', [RepositoryController::class, 'destroy']);
         Route::get('repositories/{repo}/tree', [RepositoryController::class, 'tree']);
         Route::get('repositories/{repo}/blob', [RepositoryController::class, 'blob']);
         Route::get('repositories/{repo}/raw', [RepositoryController::class, 'raw']);
         Route::get('repositories/{repo}/zip', [RepositoryController::class, 'zip']);
         Route::get('repositories/{repo}/sql-scripts', [RepositoryController::class, 'sqlScripts']);
         Route::post('repositories/{repo}/upload', [RepositoryController::class, 'upload']);
+        Route::post('repositories/{repo}/extract-zip', [RepositoryController::class, 'extractZip']);
         Route::post('repositories/{repo}/save-file', [RepositoryController::class, 'saveFile']);
-        Route::delete('repositories/{repo}/delete-file', [RepositoryController::class, 'deleteFile']);
+        Route::post('repositories/{repo}/create-folder', [RepositoryController::class, 'createFolder']);
+        Route::post('repositories/{repo}/rename', [RepositoryController::class, 'renameFile']);
+        Route::match(['delete', 'post'], 'repositories/{repo}/delete-file', [RepositoryController::class, 'deleteFile']);
         Route::get('repositories/{repo}/commits', [RepositoryController::class, 'commits']);
         Route::get('repositories/{repo}/schema-preview', [RepositoryController::class, 'schemaPreview']);
         Route::post('repositories/{repo}/init-db', [RepositoryController::class, 'initDatabase']);
@@ -87,6 +95,23 @@ Route::prefix('api')->group(function () {
         Route::delete('projects/{id}/tables/{table}', [TableController::class, 'destroy']);
         Route::get('projects/{id}/tables/{table}/csv', [TableController::class, 'downloadCsv']);
         Route::get('projects/{id}/database/export', [TableController::class, 'downloadDatabaseZip']);
+
+        // Ollama & Local LLM Chatbot API
+        Route::get('llm/status', [LlmController::class, 'status']);
+        Route::put('llm/settings', [LlmController::class, 'updateSettings']);
+        Route::post('llm/service/start', [LlmController::class, 'startService']);
+        Route::post('llm/models/pull', [LlmController::class, 'pullModel']);
+        Route::get('llm/models/pull/{pullId}', [LlmController::class, 'pullStatus']);
+        Route::post('llm/models/show', [LlmController::class, 'showModel']);
+        Route::delete('llm/models', [LlmController::class, 'deleteModel']);
+        Route::get('llm/conversations', [LlmController::class, 'conversations']);
+        Route::post('llm/conversations', [LlmController::class, 'createConversation']);
+        Route::get('llm/conversations/{id}', [LlmController::class, 'showConversation']);
+        Route::patch('llm/conversations/{id}', [LlmController::class, 'updateConversation']);
+        Route::delete('llm/conversations/{id}', [LlmController::class, 'deleteConversation']);
+        Route::get('llm/projects/{id}/schema', [LlmController::class, 'projectSchema']);
+        Route::post('llm/execute-sql', [LlmController::class, 'executeSql']);
+        Route::post('llm/chat', [LlmController::class, 'chat']);
 
         // Super Admin Only: Full Audit Logs & User Management
         Route::middleware([EnsureSuperAdmin::class])->group(function () {

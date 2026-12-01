@@ -116,6 +116,12 @@ if [ "$CMD" = status ]; then
     printf '\033[1;33m[OFF]\033[0m Cloudflare Tunnel tidak berjalan (jalankan: bash tunnel.sh cloudflare)\n'
   fi
 
+  if curl -sf "http://127.0.0.1:11434/api/version" >/dev/null 2>&1; then
+    printf '\033[1;32m[OK]\033[0m Ollama Local LLM aktif (port 11434)\n'
+  else
+    printf '\033[1;33m[OFF]\033[0m Ollama Local LLM tidak aktif (opsional: ollama serve)\n'
+  fi
+
   echo "----------------------------------------"
   code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/api/ping" 2>/dev/null || true)"
   if [ "$code" = 200 ]; then
@@ -246,6 +252,18 @@ sed -e "s#/home/pi/Database/postgres-manager#$ROOT#g" -e "s#php8.2-fpm.sock#php$
 sudo ln -sf /etc/nginx/sites-available/postgres-manager /etc/nginx/sites-enabled/postgres-manager
 sudo nginx -t
 sudo systemctl reload nginx
+
+# Konfigurasi batas upload PHP-FPM maksimal (50 GB per file, 3600s timeout)
+if [ -d "/etc/php/${PHPV}/fpm/conf.d" ]; then
+  sudo tee "/etc/php/${PHPV}/fpm/conf.d/99-pgm-upload.ini" >/dev/null <<'INI'
+upload_max_filesize = 50G
+post_max_size = 50G
+max_file_uploads = 5000
+max_execution_time = 3600
+max_input_time = 3600
+memory_limit = 512M
+INI
+fi
 
 # ---------------------------------------------------------------- 8. izin
 log "8/9 Izin file untuk www-data"

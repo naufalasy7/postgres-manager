@@ -51,4 +51,9 @@ class User extends Authenticatable
     {
         return $this->role === 'super_admin' || $this->email === 'nnaufalasyam7@gmail.com';
     }
+
+    public function isAdmin(): bool
+    {
+        return in_array($this->role, ['super_admin', 'admin']) || $this->isSuperAdmin();
+    }
 }

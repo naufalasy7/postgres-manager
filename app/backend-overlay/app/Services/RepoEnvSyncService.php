@@ -65,37 +65,45 @@ class RepoEnvSyncService
             $syncedFiles[] = '.env';
         }
 
-        // 2. Target sekunder: subdirektori aplikasi umum (backend, server, api, app, core)
+        // 2. Target sekunder: subdirektori aplikasi umum & penemuan rekursif (mendukung repo hasil ekstrak ZIP bersarang)
         $subdirs = ['backend', 'server', 'api', 'app', 'src', 'core'];
+        $candidateDirs = [];
         foreach ($subdirs as $sub) {
             $subPath = $repoPath . '/' . $sub;
             if (is_dir($subPath)) {
-                $subEnv = $subPath . '/.env';
-                $subExample = $subPath . '/.env.example';
-
-                // Sinkronkan jika .env sudah ada, atau jika ada .env.example, atau ada file proyek backend
-                $hasBackendProject = file_exists($subPath . '/package.json')
-                    || file_exists($subPath . '/requirements.txt')
-                    || file_exists($subPath . '/pyproject.toml')
-                    || file_exists($subPath . '/alembic.ini')
-                    || file_exists($subPath . '/composer.json')
-                    || is_dir($subPath . '/prisma');
-
-                if (file_exists($subEnv) || file_exists($subExample) || $hasBackendProject) {
-                    if ($this->writeOrUpdateEnv($subEnv, $managedVariables, $subExample, $dbName, $host, $port, $dbUser, $dbPass, $databaseUrl, $postgresUrl, $asyncUrl)) {
-                        $syncedFiles[] = $sub . '/.env';
-                    }
-                }
+                $candidateDirs[$subPath] = $sub;
             }
         }
 
-        // 3. Dukungan kompatibilitas backward (seperti config.env pada smartroom)
         $configEnvFiles = [
             $repoPath . '/smartroom-pi/smartroom-pi/config.env',
             $repoPath . '/smartroom-pi/config.env',
             $repoPath . '/config.env',
         ];
-        foreach ($configEnvFiles as $cfgPath) {
+
+        $this->discoverNestedEnvTargets($repoPath, $repoPath, 0, 6, $candidateDirs, $configEnvFiles);
+
+        foreach ($candidateDirs as $subPath => $relSub) {
+            $subEnv = $subPath . '/.env';
+            $subExample = $subPath . '/.env.example';
+
+            // Sinkronkan jika .env sudah ada, atau jika ada .env.example, atau ada file proyek backend
+            $hasBackendProject = file_exists($subPath . '/package.json')
+                || file_exists($subPath . '/requirements.txt')
+                || file_exists($subPath . '/pyproject.toml')
+                || file_exists($subPath . '/alembic.ini')
+                || file_exists($subPath . '/composer.json')
+                || is_dir($subPath . '/prisma');
+
+            if (file_exists($subEnv) || file_exists($subExample) || $hasBackendProject) {
+                if ($this->writeOrUpdateEnv($subEnv, $managedVariables, $subExample, $dbName, $host, $port, $dbUser, $dbPass, $databaseUrl, $postgresUrl, $asyncUrl)) {
+                    $syncedFiles[] = ($relSub !== '' ? $relSub . '/' : '') . '.env';
+                }
+            }
+        }
+
+        // 3. Dukungan kompatibilitas backward (seperti config.env pada smartroom)
+        foreach (array_unique($configEnvFiles) as $cfgPath) {
             if (file_exists($cfgPath)) {
                 if ($this->updateConfigEnv($cfgPath, $host, $port, $dbName, $dbUser, $dbPass)) {
                     $rel = ltrim(substr($cfgPath, strlen($repoPath)), '/');
@@ -108,6 +116,50 @@ class RepoEnvSyncService
         $this->ensureGitIgnore($repoPath);
 
         return array_unique($syncedFiles);
+    }
+
+    /**
+     * Cari subdirektori aplikasi dan config.env secara rekursif dalam repository bersarang.
+     */
+    protected function discoverNestedEnvTargets(
+        string $repoRoot,
+        string $dir,
+        int $depth,
+        int $maxDepth,
+        array &$candidateDirs,
+        array &$configEnvFiles
+    ): void {
+        if ($depth > $maxDepth) {
+            return;
+        }
+        $skip = ['.git', 'node_modules', '.venv', 'venv', '__pycache__', 'vendor', 'logs', 'database', 'firmware', 'dist', 'build'];
+        $items = @scandir($dir);
+        if (!$items) {
+            return;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $full = $dir . '/' . $item;
+            if (is_file($full) && $item === 'config.env') {
+                $configEnvFiles[] = $full;
+            } elseif (is_dir($full) && !is_link($full) && !in_array($item, $skip, true)) {
+                $rel = ltrim(substr($full, strlen($repoRoot)), '/');
+                if (
+                    file_exists($full . '/.env')
+                    || file_exists($full . '/.env.example')
+                    || file_exists($full . '/package.json')
+                    || file_exists($full . '/requirements.txt')
+                    || file_exists($full . '/pyproject.toml')
+                    || file_exists($full . '/composer.json')
+                    || in_array($item, ['backend', 'server', 'api'], true)
+                ) {
+                    $candidateDirs[$full] = $rel;
+                }
+                $this->discoverNestedEnvTargets($repoRoot, $full, $depth + 1, $maxDepth, $candidateDirs, $configEnvFiles);
+            }
+        }
     }
 
     /**

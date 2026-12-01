@@ -21,6 +21,7 @@ import {
   Database,
   File as FileIcon,
   Archive,
+  PackageOpen,
   Play,
   Lock,
   ShieldAlert,
@@ -30,7 +31,9 @@ import {
   Unlink2,
   Sparkles,
   RefreshCw,
-  CheckCircle2
+  CheckCircle2,
+  FolderPlus,
+  Tag
 } from 'lucide-react'
 import { marked } from 'marked'
 
@@ -149,13 +152,16 @@ async function getFilesFromDataTransfer(dataTransfer: DataTransfer): Promise<Upl
         entry.file(
           (file: File) => {
             const rel = currentPath ? `${currentPath}/${file.name}` : file.name
-            result.push({ file, relativePath: rel })
+            if (!rel.split('/').includes('.git')) {
+              result.push({ file, relativePath: rel })
+            }
             resolve()
           },
           () => resolve()
         )
       })
     } else if (entry.isDirectory) {
+      if (entry.name === '.git') return
       const reader = entry.createReader()
       const dirPath = currentPath ? `${currentPath}/${entry.name}` : entry.name
 
@@ -185,17 +191,22 @@ async function getFilesFromDataTransfer(dataTransfer: DataTransfer): Promise<Upl
 
   const items = dataTransfer.items
   if (items && items.length > 0 && (items[0] as any).webkitGetAsEntry) {
+    // Collect entries synchronously before awaiting, as DataTransferItemList clears after yield
+    const entries: any[] = []
     for (let i = 0; i < items.length; i++) {
       const entry = items[i].webkitGetAsEntry()
-      if (entry) {
-        await traverseEntry(entry, '')
-      }
+      if (entry) entries.push(entry)
+    }
+    for (const entry of entries) {
+      await traverseEntry(entry, '')
     }
   } else if (dataTransfer.files && dataTransfer.files.length > 0) {
     for (let i = 0; i < dataTransfer.files.length; i++) {
       const file = dataTransfer.files[i]
       const rel = (file as any).webkitRelativePath || file.name
-      result.push({ file, relativePath: rel })
+      if (!rel.split('/').includes('.git')) {
+        result.push({ file, relativePath: rel })
+      }
     }
   }
 
@@ -211,7 +222,7 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
 
   const isOperator = currentUser?.role === 'user'
   const currentRepoObj = repos.find(r => r.name === selectedRepo)
-  const canEditRepo = currentUser?.is_super_admin || (currentRepoObj?.can_edit ?? !isOperator)
+  const canEditRepo = !isOperator && (Boolean(currentUser?.is_super_admin) || currentUser?.role === 'admin' || (currentRepoObj?.can_edit ?? true))
 
   // Ecosystem & Projects Integration
   const [projects, setProjects] = useState<any[]>([])
@@ -229,14 +240,48 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
   const [isCreatingFile, setIsCreatingFile] = useState(false)
   const [editContent, setEditContent] = useState('')
   const [newFilePath, setNewFilePath] = useState('')
+  const [editFilePath, setEditFilePath] = useState('')
   const [commitMsg, setCommitMsg] = useState('')
   const [commits, setCommits] = useState<CommitItem[] | null>(null)
+
+  // Modals for File & Folder Management
+  const [showNewFolderModal, setShowNewFolderModal] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+
+  const [showRenameModal, setShowRenameModal] = useState(false)
+  const [renameTarget, setRenameTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null)
+  const [newRenamedPath, setNewRenamedPath] = useState('')
+  const [renameCommitMsg, setRenameCommitMsg] = useState('')
+
+  const [showDeleteModal, setShowDeleteModal] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null)
+  const [deleteCommitMsg, setDeleteCommitMsg] = useState('')
+
+  const [showDeleteRepoModal, setShowDeleteRepoModal] = useState(false)
+  const [deleteRepoConfirmName, setDeleteRepoConfirmName] = useState('')
 
   // Upload state
   const [isDragging, setIsDragging] = useState(false)
   const [uploadItems, setUploadItems] = useState<UploadFileItem[]>([])
   const [showUploadModal, setShowUploadModal] = useState(false)
   const [uploadCommitMsg, setUploadCommitMsg] = useState('')
+  const [uploadModalError, setUploadModalError] = useState('')
+  const [extractZipOnUpload, setExtractZipOnUpload] = useState(false)
+  const [keepZipAfterExtract, setKeepZipAfterExtract] = useState(false)
+  const [stripZipRootOnUpload, setStripZipRootOnUpload] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<{
+    doneBytes: number
+    totalBytes: number
+    label: string
+  } | null>(null)
+
+  // Extract existing ZIP modal state
+  const [showExtractZipModal, setShowExtractZipModal] = useState(false)
+  const [extractZipTarget, setExtractZipTarget] = useState<{ path: string; name: string } | null>(null)
+  const [extractDestPath, setExtractDestPath] = useState('')
+  const [extractDeleteZip, setExtractDeleteZip] = useState(true)
+  const [extractStripRoot, setExtractStripRoot] = useState(false)
+  const [extractCommitMsg, setExtractCommitMsg] = useState('')
 
   // Modals & UI status
   const [showNewRepoModal, setShowNewRepoModal] = useState(false)
@@ -264,6 +309,7 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
+  const zipInputRef = useRef<HTMLInputElement>(null)
 
   // Load repositories on mount
   const loadRepos = async (keepSelection = true) => {
@@ -391,6 +437,11 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
       const items = await getFilesFromDataTransfer(e.dataTransfer)
       if (items.length > 0) {
         setUploadItems(items)
+        setUploadModalError('')
+        setUploadProgress(null)
+        setExtractZipOnUpload(false)
+        setKeepZipAfterExtract(false)
+        setStripZipRootOnUpload(false)
         const hasFolders = items.some(i => i.relativePath.includes('/'))
         const defaultCommit = hasFolders
           ? `Upload folder structure (${items.length} files)`
@@ -399,6 +450,8 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
           : `Upload ${items.length} files`
         setUploadCommitMsg(defaultCommit)
         setShowUploadModal(true)
+      } else {
+        setErrorMsg('Folder kosong atau tidak ada file valid yang dapat diunggah.')
       }
     } catch (err: any) {
       setErrorMsg('Gagal membaca file atau folder yang ditarik: ' + err.message)
@@ -407,48 +460,288 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
     }
   }
 
-  // Handle file/folder upload submit
+  // Handle file/folder upload submit (batched & parallel-chunked for multi-GB uploads under Nginx/PHP/Cloudflare limits)
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedRepo || uploadItems.length === 0) return
 
+    const MAX_FILES_PER_BATCH = 10
+    const MAX_BYTES_PER_BATCH = 768 * 1024 // 768 KB per request (safe even under default 1MB Nginx & Cloudflare Tunnel)
+    const CHUNK_SIZE = 768 * 1024
+    const CHUNK_CONCURRENCY = 4
+    const MAX_RETRIES = 3
+
+    type UploadPlanStep =
+      | { kind: 'batch'; items: UploadFileItem[]; bytes: number }
+      | {
+          kind: 'chunked_file'
+          item: UploadFileItem
+          uploadId: string
+          totalChunks: number
+        }
+
+    const plan: UploadPlanStep[] = []
+    let currentBatch: UploadFileItem[] = []
+    let currentBytes = 0
+
+    const flushBatch = () => {
+      if (currentBatch.length > 0) {
+        plan.push({ kind: 'batch', items: currentBatch, bytes: currentBytes })
+        currentBatch = []
+        currentBytes = 0
+      }
+    }
+
+    for (const item of uploadItems) {
+      if (item.file.size > CHUNK_SIZE) {
+        flushBatch()
+        const totalChunks = Math.ceil(item.file.size / CHUNK_SIZE)
+        const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+        plan.push({
+          kind: 'chunked_file',
+          item,
+          uploadId,
+          totalChunks
+        })
+        continue
+      }
+
+      const wouldExceedCount = currentBatch.length >= MAX_FILES_PER_BATCH
+      const wouldExceedBytes = currentBatch.length > 0 && currentBytes + item.file.size > MAX_BYTES_PER_BATCH
+      if (wouldExceedCount || wouldExceedBytes) {
+        flushBatch()
+      }
+      currentBatch.push(item)
+      currentBytes += item.file.size
+    }
+    flushBatch()
+
+    const totalBytes = Math.max(
+      1,
+      uploadItems.reduce((acc, curr) => acc + curr.file.size, 0)
+    )
+    const rawBase =
+      (typeof window !== 'undefined' ? localStorage.getItem('pgm_backend_url') : '') ||
+      ((import.meta as any).env?.VITE_API_URL || '')
+    const apiBase = (rawBase || '').trim().replace(/\/$/, '')
+    const hasZipItems = uploadItems.some(i => i.file.name.toLowerCase().endsWith('.zip'))
+    const shouldExtractZip = hasZipItems && extractZipOnUpload
+    const commitMessage = uploadCommitMsg || (shouldExtractZip ? `Extract uploaded ZIP` : `Upload ${uploadItems.length} items`)
+    const uploadEndpoint = `${apiBase}/api/repositories/${encodeURIComponent(selectedRepo)}/upload`
+
+    const postFormWithRetry = async (fd: FormData, label: string): Promise<any> => {
+      let lastErr: Error | null = null
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        let r: Response
+        try {
+          r = await fetch(uploadEndpoint, {
+            method: 'POST',
+            credentials: 'include',
+            body: fd,
+            headers: {
+              Accept: 'application/json',
+              'X-XSRF-TOKEN': xsrf()
+            }
+          })
+        } catch (netErr: any) {
+          lastErr = new Error(
+            `Gagal terhubung ke backend (${label}) — ${netErr?.message || 'Network error'}. Pastikan server & tunnel aktif.`
+          )
+          if (attempt < MAX_RETRIES) {
+            await new Promise(res => setTimeout(res, 600 * (attempt + 1)))
+            continue
+          }
+          throw lastErr
+        }
+
+        if (!r.ok) {
+          if (r.status === 413) {
+            throw new Error(`Ukuran request ditolak server (HTTP 413 Request Entity Too Large) saat: ${label}`)
+          }
+          if ([429, 502, 503, 504].includes(r.status) && attempt < MAX_RETRIES) {
+            await new Promise(res => setTimeout(res, 800 * (attempt + 1)))
+            continue
+          }
+          const err = await r.json().catch(() => ({ message: r.statusText || `HTTP ${r.status}` }))
+          throw new Error(err.message || `Upload gagal (HTTP ${r.status}).`)
+        }
+
+        return await r.json().catch(() => null)
+      }
+      throw lastErr || new Error(`Upload gagal saat: ${label}`)
+    }
+
     try {
       setActionBusy(true)
       setErrorMsg('')
-      const fd = new FormData()
-      fd.append('path', currentPath)
-      fd.append('commit_message', uploadCommitMsg || `Upload ${uploadItems.length} items`)
+      setUploadModalError('')
+      let doneBytes = 0
+      let lastResponseData: any = null
 
-      const relativePaths: string[] = []
-      uploadItems.forEach(item => {
-        fd.append('files[]', item.file)
-        relativePaths.push(item.relativePath)
-      })
-      fd.append('relative_paths', JSON.stringify(relativePaths))
+      for (let stepIdx = 0; stepIdx < plan.length; stepIdx++) {
+        const step = plan[stepIdx]
+        const isLastStep = stepIdx === plan.length - 1
 
-      const apiBase = (typeof window !== 'undefined' ? (localStorage.getItem('pgm_backend_url') || '') : '') || ((import.meta as any).env?.VITE_API_URL || '').replace(/\/$/, '')
-      const r = await fetch(`${apiBase}/api/repositories/${encodeURIComponent(selectedRepo)}/upload`, {
-        method: 'POST',
-        credentials: 'include',
-        body: fd,
-        headers: {
-          Accept: 'application/json',
-          'X-XSRF-TOKEN': xsrf()
+        if (step.kind === 'batch') {
+          const label = `Mengunggah batch ${stepIdx + 1}/${plan.length} (${step.items.length} file)...`
+          setUploadProgress({ doneBytes, totalBytes, label })
+
+          const fd = new FormData()
+          fd.append('path', currentPath)
+          fd.append('commit_message', commitMessage)
+          fd.append('defer_commit', isLastStep ? '0' : '1')
+          if (shouldExtractZip) {
+            fd.append('extract_zip', '1')
+            fd.append('keep_zip', keepZipAfterExtract ? '1' : '0')
+            fd.append('strip_root_folder', stripZipRootOnUpload ? '1' : '0')
+          }
+          const relativePaths: string[] = []
+          step.items.forEach(item => {
+            fd.append('files[]', item.file)
+            relativePaths.push(item.relativePath)
+          })
+          fd.append('relative_paths', JSON.stringify(relativePaths))
+
+          const respJson = await postFormWithRetry(fd, label)
+          if (isLastStep) lastResponseData = respJson
+          doneBytes += step.bytes
+          continue
         }
-      })
 
-      if (!r.ok) {
-        const err = await r.json().catch(() => ({ message: r.statusText }))
-        throw new Error(err.message || 'Upload gagal.')
+        // Chunked file upload: upload chunks 0 .. totalChunks - 2 in parallel, then final chunk
+        const { item, uploadId, totalChunks } = step
+        const isZipFile = item.file.name.toLowerCase().endsWith('.zip')
+
+        const sendChunk = async (chunkIndex: number) => {
+          const start = chunkIndex * CHUNK_SIZE
+          const end = Math.min(item.file.size, start + CHUNK_SIZE)
+          const chunkBytes = end - start
+          const isFinalChunk = chunkIndex === totalChunks - 1
+          const label =
+            isFinalChunk && shouldExtractZip && isZipFile
+              ? `Menyatukan & mengekstrak ${item.relativePath} (${chunkIndex + 1}/${totalChunks})...`
+              : isFinalChunk
+              ? `Menyatukan ${item.relativePath} (${chunkIndex + 1}/${totalChunks})...`
+              : `Mengunggah ${item.relativePath} (bagian ${chunkIndex + 1}/${totalChunks})...`
+
+          const fd = new FormData()
+          fd.append('path', currentPath)
+          fd.append('commit_message', commitMessage)
+          fd.append('defer_commit', isLastStep && isFinalChunk ? '0' : '1')
+          if (shouldExtractZip) {
+            fd.append('extract_zip', '1')
+            fd.append('keep_zip', keepZipAfterExtract ? '1' : '0')
+            fd.append('strip_root_folder', stripZipRootOnUpload ? '1' : '0')
+          }
+          fd.append('files[]', item.file.slice(start, end), item.file.name)
+          fd.append('relative_paths', JSON.stringify([item.relativePath]))
+          fd.append('upload_id', uploadId)
+          fd.append('chunk_index', String(chunkIndex))
+          fd.append('total_chunks', String(totalChunks))
+
+          const respJson = await postFormWithRetry(fd, label)
+          doneBytes += chunkBytes
+          setUploadProgress({
+            doneBytes,
+            totalBytes,
+            label
+          })
+          return respJson
+        }
+
+        if (totalChunks > 1) {
+          setUploadProgress({
+            doneBytes,
+            totalBytes,
+            label: `Mengunggah ${item.relativePath} (0/${totalChunks} bagian)...`
+          })
+          let nextChunk = 0
+          const preFinalCount = totalChunks - 1
+          const workerCount = Math.min(CHUNK_CONCURRENCY, preFinalCount)
+          const workers = Array.from({ length: workerCount }, async () => {
+            while (nextChunk < preFinalCount) {
+              const idx = nextChunk++
+              await sendChunk(idx)
+            }
+          })
+          await Promise.all(workers)
+        }
+
+        const finalResp = await sendChunk(totalChunks - 1)
+        if (isLastStep) {
+          lastResponseData = finalResp
+        }
       }
 
+      const uploadedCount = uploadItems.length
       setShowUploadModal(false)
       setUploadItems([])
       setUploadCommitMsg('')
+      setUploadProgress(null)
+      setUploadModalError('')
+      setExtractZipOnUpload(false)
+      setKeepZipAfterExtract(false)
+      setStripZipRootOnUpload(false)
+      setSuccessMsg(
+        shouldExtractZip && lastResponseData?.message
+          ? lastResponseData.message
+          : `Berhasil mengunggah & commit ${uploadedCount} file.`
+      )
       await loadTree(selectedRepo, currentPath)
       await loadRepos()
     } catch (e: any) {
-      setErrorMsg(e.message || 'Gagal mengunggah file/folder.')
+      const msg = e.message || 'Gagal mengunggah file/folder.'
+      setUploadModalError(msg)
+      setErrorMsg(msg)
+    } finally {
+      setActionBusy(false)
+      setUploadProgress(null)
+    }
+  }
+
+  const openExtractZipModal = (zipPath: string, zipName: string) => {
+    const parentDir = zipPath.includes('/') ? zipPath.substring(0, zipPath.lastIndexOf('/')) : ''
+    setExtractZipTarget({ path: zipPath, name: zipName })
+    setExtractDestPath(parentDir)
+    setExtractDeleteZip(true)
+    setExtractStripRoot(false)
+    setExtractCommitMsg(`Extract ${zipName}`)
+    setShowExtractZipModal(true)
+  }
+
+  const handleExtractZipSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRepo || !extractZipTarget) return
+
+    try {
+      setActionBusy(true)
+      setErrorMsg('')
+      const targetSub = extractDestPath.trim().replace(/^\/+|\/+$/g, '')
+      const res = await api<{ message?: string }>(
+        `/repositories/${encodeURIComponent(selectedRepo)}/extract-zip`,
+        'POST',
+        {
+          path: extractZipTarget.path,
+          target_path: targetSub,
+          delete_zip: extractDeleteZip,
+          strip_root_folder: extractStripRoot,
+          commit_message: extractCommitMsg.trim() || `Extract ${extractZipTarget.name}`
+        }
+      )
+
+      const wasActive = activeFile?.path === extractZipTarget.path
+      setShowExtractZipModal(false)
+      setExtractZipTarget(null)
+      if (wasActive && extractDeleteZip) {
+        setActiveFile(null)
+        setIsEditing(false)
+      }
+      setSuccessMsg(res?.message || `Arsip ZIP berhasil diekstrak ke repository.`)
+      setTimeout(() => setSuccessMsg(''), 6000)
+      await loadTree(selectedRepo, targetSub || currentPath)
+      await loadRepos()
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Gagal mengekstrak file ZIP.')
     } finally {
       setActionBusy(false)
     }
@@ -465,8 +758,11 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
       setActionBusy(true)
       setErrorMsg('')
       const defaultMsg = isCreatingFile ? `Create ${path.split('/').pop()}` : `Update ${path.split('/').pop()}`
+      const newPath = isCreatingFile ? undefined : (editFilePath && editFilePath !== path ? editFilePath : undefined)
+
       await api(`/repositories/${encodeURIComponent(selectedRepo)}/save-file`, 'POST', {
         path,
+        new_path: newPath,
         content: editContent,
         commit_message: commitMsg || defaultMsg
       })
@@ -474,7 +770,10 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
       setIsEditing(false)
       setIsCreatingFile(false)
       setCommitMsg('')
-      await openFile(path)
+      const finalPath = newPath || path
+      setSuccessMsg(`File "${finalPath}" berhasil disimpan.`)
+      setTimeout(() => setSuccessMsg(''), 4000)
+      await openFile(finalPath)
       await loadRepos()
     } catch (e: any) {
       setErrorMsg(e.message || 'Gagal menyimpan file.')
@@ -483,29 +782,149 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
     }
   }
 
-  // Delete file
-  const handleDeleteFile = async () => {
-    if (!selectedRepo || !activeFile) return
-    const filename = activeFile.name
-    if (!confirm(`Hapus file "${filename}" dari repository? Tindakan ini akan dicatat dalam riwayat commit.`)) {
+  // Create folder
+  const handleCreateFolderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRepo || !newFolderName.trim()) return
+
+    try {
+      setActionBusy(true)
+      setErrorMsg('')
+      const fullFolderPath = currentPath ? `${currentPath}/${newFolderName.trim()}` : newFolderName.trim()
+
+      await api(`/repositories/${encodeURIComponent(selectedRepo)}/create-folder`, 'POST', {
+        path: fullFolderPath,
+        commit_message: `Create folder ${newFolderName.trim()}`
+      })
+
+      setShowNewFolderModal(false)
+      setNewFolderName('')
+      setSuccessMsg(`Folder "${fullFolderPath}" berhasil dibuat.`)
+      setTimeout(() => setSuccessMsg(''), 4000)
+
+      await loadTree(selectedRepo, currentPath)
+      await loadRepos()
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Gagal membuat folder.')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  // Rename file or folder
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRepo || !renameTarget || !newRenamedPath.trim()) return
+
+    try {
+      setActionBusy(true)
+      setErrorMsg('')
+      const defaultMsg = `Rename ${renameTarget.name} to ${newRenamedPath.trim().split('/').pop()}`
+
+      await api(`/repositories/${encodeURIComponent(selectedRepo)}/rename`, 'POST', {
+        old_path: renameTarget.path,
+        new_path: newRenamedPath.trim(),
+        commit_message: renameCommitMsg || defaultMsg
+      })
+
+      setShowRenameModal(false)
+      const oldName = renameTarget.name
+      const updatedPath = newRenamedPath.trim()
+      setRenameTarget(null)
+      setNewRenamedPath('')
+      setRenameCommitMsg('')
+
+      if (activeFile?.path === renameTarget.path) {
+        await openFile(updatedPath)
+      } else {
+        await loadTree(selectedRepo, currentPath)
+      }
+
+      setSuccessMsg(`"${oldName}" berhasil diubah menjadi "${updatedPath}".`)
+      setTimeout(() => setSuccessMsg(''), 4000)
+      await loadRepos()
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Gagal mengubah nama.')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  // Delete file or folder submit
+  const handleDeleteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRepo || !deleteTarget) return
+
+    try {
+      setActionBusy(true)
+      setErrorMsg('')
+      const defaultMsg = deleteTarget.isDir ? `Delete folder ${deleteTarget.name}` : `Delete ${deleteTarget.name}`
+      const commitMessage = deleteCommitMsg || defaultMsg
+
+      await api(
+        `/repositories/${encodeURIComponent(selectedRepo)}/delete-file?path=${encodeURIComponent(deleteTarget.path)}`,
+        'POST',
+        {
+          path: deleteTarget.path,
+          commit_message: commitMessage
+        }
+      )
+
+      setShowDeleteModal(false)
+      const deletedName = deleteTarget.name
+      const wasActive = activeFile?.path === deleteTarget.path
+      setDeleteTarget(null)
+      setDeleteCommitMsg('')
+
+      if (wasActive) {
+        const parent = activeFile.path.includes('/')
+          ? activeFile.path.substring(0, activeFile.path.lastIndexOf('/'))
+          : ''
+        setActiveFile(null)
+        setIsEditing(false)
+        await loadTree(selectedRepo, parent)
+      } else {
+        await loadTree(selectedRepo, currentPath)
+      }
+
+      setSuccessMsg(`${deleteTarget.isDir ? 'Folder' : 'File'} "${deletedName}" berhasil dihapus.`)
+      setTimeout(() => setSuccessMsg(''), 4000)
+      await loadRepos()
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Gagal menghapus file/folder.')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  // Delete whole repository submit
+  const handleDeleteRepoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRepo) return
+    if (deleteRepoConfirmName.trim() !== selectedRepo) {
+      setErrorMsg(`Nama konfirmasi harus sama persis dengan "${selectedRepo}"`)
       return
     }
 
     try {
       setActionBusy(true)
       setErrorMsg('')
-      await api(`/repositories/${encodeURIComponent(selectedRepo)}/delete-file`, 'DELETE', {
-        path: activeFile.path,
-        commit_message: `Delete ${filename}`
+      await api(`/repositories/${encodeURIComponent(selectedRepo)}`, 'POST', {
+        _method: 'DELETE'
       })
 
-      const parent = activeFile.path.includes('/')
-        ? activeFile.path.substring(0, activeFile.path.lastIndexOf('/'))
-        : ''
-      await loadTree(selectedRepo, parent)
-      await loadRepos()
+      setShowDeleteRepoModal(false)
+      setDeleteRepoConfirmName('')
+      const deletedRepoName = selectedRepo
+      setSelectedRepo(null)
+      setActiveFile(null)
+      setTreeData(null)
+      setSuccessMsg(`Repository "${deletedRepoName}" berhasil dihapus secara permanen.`)
+      setTimeout(() => setSuccessMsg(''), 4000)
+
+      await loadRepos(false)
     } catch (e: any) {
-      setErrorMsg(e.message || 'Gagal menghapus file.')
+      setErrorMsg(e.message || 'Gagal menghapus repository.')
     } finally {
       setActionBusy(false)
     }
@@ -705,7 +1124,9 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
     if (bytes === null || bytes === undefined) return '-'
     if (bytes < 1024) return bytes + ' B'
     if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB'
-    return (bytes / 1048576).toFixed(2) + ' MB'
+    if (bytes < 1073741824) return (bytes / 1048576).toFixed(2) + ' MB'
+    if (bytes < 1099511627776) return (bytes / 1073741824).toFixed(2) + ' GB'
+    return (bytes / 1099511627776).toFixed(2) + ' TB'
   }
 
   const getFileIcon = (name: string) => {
@@ -1005,6 +1426,20 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                 <Download className="w-3.5 h-3.5" />
                 <span>Download ZIP</span>
               </a>
+
+              {canEditRepo && (
+                <button
+                  onClick={() => {
+                    setDeleteRepoConfirmName('')
+                    setShowDeleteRepoModal(true)
+                  }}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-red-950/40 hover:bg-red-900/60 border border-red-900/80 text-xs text-red-300 transition"
+                  title="Hapus seluruh repository ini secara permanen"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                  <span>Hapus Repo</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1235,7 +1670,28 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                     <span>Upload Folder</span>
                   </button>
 
-                  {/* Hidden inputs for file & folder picking */}
+                  <button
+                    onClick={() => zipInputRef.current?.click()}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-950/60 border border-emerald-800/80 text-xs text-emerald-300 hover:bg-emerald-900/60"
+                    title="Upload arsip .zip (dipecah per 768KB paralel agar mendukung file bergiga-giga tanpa batas upload server) lalu ekstrak langsung di dalam repository"
+                  >
+                    <PackageOpen className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Upload &amp; Ekstrak ZIP</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      setNewFolderName('')
+                      setShowNewFolderModal(true)
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:bg-slate-800"
+                    title="Buat folder baru di direktori ini"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Buat Folder</span>
+                  </button>
+
+                  {/* Hidden inputs for file, folder & zip picking */}
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -1248,11 +1704,52 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                           relativePath: f.name
                         }))
                         setUploadItems(items)
+                        setUploadModalError('')
+                        setUploadProgress(null)
+                        setExtractZipOnUpload(false)
+                        setKeepZipAfterExtract(false)
+                        setStripZipRootOnUpload(false)
                         setUploadCommitMsg(
                           items.length === 1 ? `Upload ${items[0].relativePath}` : `Upload ${items.length} files`
                         )
                         setShowUploadModal(true)
                       }
+                      e.target.value = ''
+                    }}
+                  />
+
+                  <input
+                    ref={zipInputRef}
+                    type="file"
+                    accept=".zip,application/zip,application/x-zip-compressed"
+                    multiple
+                    className="hidden"
+                    onChange={e => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        const items: UploadFileItem[] = Array.from(e.target.files)
+                          .filter(f => f.name.toLowerCase().endsWith('.zip'))
+                          .map(f => ({
+                            file: f,
+                            relativePath: f.name
+                          }))
+                        if (items.length > 0) {
+                          setUploadItems(items)
+                          setUploadModalError('')
+                          setUploadProgress(null)
+                          setExtractZipOnUpload(true)
+                          setKeepZipAfterExtract(false)
+                          setStripZipRootOnUpload(false)
+                          setUploadCommitMsg(
+                            items.length === 1
+                              ? `Upload & extract ${items[0].relativePath}`
+                              : `Upload & extract ${items.length} ZIP archives`
+                          )
+                          setShowUploadModal(true)
+                        } else {
+                          setErrorMsg('Pilih file berformat .zip.')
+                        }
+                      }
+                      e.target.value = ''
                     }}
                   />
 
@@ -1266,14 +1763,28 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                     className="hidden"
                     onChange={e => {
                       if (e.target.files && e.target.files.length > 0) {
-                        const items: UploadFileItem[] = Array.from(e.target.files).map(f => ({
-                          file: f,
-                          relativePath: (f as any).webkitRelativePath || f.name
-                        }))
-                        setUploadItems(items)
-                        setUploadCommitMsg(`Upload folder (${items.length} files)`)
-                        setShowUploadModal(true)
+                        const items: UploadFileItem[] = Array.from(e.target.files)
+                          .map(f => ({
+                            file: f,
+                            relativePath: ((f as any).webkitRelativePath || f.name).replace(/\\/g, '/')
+                          }))
+                          .filter(item => !item.relativePath.split('/').includes('.git'))
+                        if (items.length > 0) {
+                          setUploadItems(items)
+                          setUploadModalError('')
+                          setUploadProgress(null)
+                          setExtractZipOnUpload(false)
+                          setKeepZipAfterExtract(false)
+                          setStripZipRootOnUpload(false)
+                          setUploadCommitMsg(`Upload folder (${items.length} files)`)
+                          setShowUploadModal(true)
+                        } else {
+                          setErrorMsg('Folder yang dipilih kosong atau hanya berisi metadata .git.')
+                        }
+                      } else {
+                        setErrorMsg('Folder yang dipilih tidak memiliki file untuk diunggah.')
                       }
+                      e.target.value = ''
                     }}
                   />
                 </>
@@ -1457,23 +1968,56 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                     </button>
                   )}
 
-                  {!isEditing && canEditRepo && (
+                  {!isEditing && canEditRepo && activeFile.name.toLowerCase().endsWith('.zip') && (
+                    <button
+                      onClick={() => openExtractZipModal(activeFile.path, activeFile.name)}
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-900/80 border border-emerald-700 text-emerald-200 hover:bg-emerald-800 font-medium"
+                      title="Ekstrak isi file ZIP ini langsung di dalam repository"
+                    >
+                      <PackageOpen className="w-3.5 h-3.5" />
+                      <span>Ekstrak ZIP</span>
+                    </button>
+                  )}
+
+                  {!isEditing && canEditRepo && !activeFile.is_binary && (
                     <button
                       onClick={() => {
+                        setEditFilePath(activeFile.path)
                         setEditContent(activeFile.content || '')
                         setCommitMsg('')
                         setIsEditing(true)
                       }}
                       className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700"
+                      title="Edit file di browser"
                     >
                       <Pencil className="w-3.5 h-3.5 text-slate-300" />
                       <span>Edit</span>
                     </button>
                   )}
 
+                  {!isEditing && canEditRepo && (
+                    <button
+                      onClick={() => {
+                        setRenameTarget({ path: activeFile.path, name: activeFile.name, isDir: false })
+                        setNewRenamedPath(activeFile.path)
+                        setRenameCommitMsg('')
+                        setShowRenameModal(true)
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800"
+                      title="Ganti nama file atau pindahkan"
+                    >
+                      <Tag className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Rename</span>
+                    </button>
+                  )}
+
                   {canEditRepo && (
                     <button
-                      onClick={handleDeleteFile}
+                      onClick={() => {
+                        setDeleteTarget({ path: activeFile.path, name: activeFile.name, isDir: false })
+                        setDeleteCommitMsg('')
+                        setShowDeleteModal(true)
+                      }}
                       className="flex items-center gap-1 px-2.5 py-1 rounded bg-red-950/40 border border-red-900 text-red-400 hover:bg-red-900/60"
                       title="Hapus file"
                     >
@@ -1497,6 +2041,20 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
               {/* Content / Editor Area */}
               {isEditing ? (
                 <form onSubmit={handleSaveFile} className="p-4 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm text-slate-400 font-mono">
+                      {selectedRepo}/
+                    </span>
+                    <input
+                      type="text"
+                      value={editFilePath}
+                      onChange={e => setEditFilePath(e.target.value)}
+                      placeholder="path/to/filename.ext"
+                      className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm font-mono text-white focus:border-emerald-500 focus:outline-none"
+                      title="Ganti nama atau path file ini saat menyimpan (fitur seperti GitHub)"
+                      required
+                    />
+                  </div>
                   <textarea
                     rows={20}
                     value={editContent}
@@ -1530,18 +2088,30 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                   </div>
                 </form>
               ) : activeFile.is_binary ? (
-                <div className="p-8 text-center text-slate-400 space-y-2">
+                <div className="p-8 text-center text-slate-400 space-y-3">
                   <FileIcon className="w-12 h-12 mx-auto text-slate-600" />
                   <p className="text-sm">File biner tidak dapat ditampilkan langsung di browser.</p>
-                  <a
-                    href={`/api/repositories/${encodeURIComponent(selectedRepo)}/raw?path=${encodeURIComponent(
-                      activeFile.path
-                    )}&download=1`}
-                    download
-                    className="inline-block px-4 py-2 rounded-md bg-emerald-600 text-white text-xs font-medium"
-                  >
-                    Download File ({formatBytes(activeFile.size)})
-                  </a>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {canEditRepo && activeFile.name.toLowerCase().endsWith('.zip') && (
+                      <button
+                        type="button"
+                        onClick={() => openExtractZipModal(activeFile.path, activeFile.name)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                      >
+                        <PackageOpen className="w-4 h-4" />
+                        <span>Ekstrak ZIP di Repository</span>
+                      </button>
+                    )}
+                    <a
+                      href={`/api/repositories/${encodeURIComponent(selectedRepo)}/raw?path=${encodeURIComponent(
+                        activeFile.path
+                      )}&download=1`}
+                      download
+                      className="inline-block px-4 py-2 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-white text-xs font-medium"
+                    >
+                      Download File ({formatBytes(activeFile.size)})
+                    </a>
+                  </div>
                 </div>
               ) : (
                 <div className="flex bg-slate-950 overflow-x-auto text-xs font-mono">
@@ -1594,6 +2164,7 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                         <th className="py-2 px-3 font-medium">Pesan Terakhir</th>
                         <th className="py-2 px-3 font-medium text-right">Ukuran</th>
                         <th className="py-2 px-3 font-medium text-right">Waktu</th>
+                        {canEditRepo && <th className="py-2 px-3 font-medium text-right">Aksi</th>}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 font-mono text-xs">
@@ -1607,7 +2178,7 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                           }}
                           className="hover:bg-slate-800/50 cursor-pointer text-slate-400"
                         >
-                          <td colSpan={4} className="py-2.5 px-3 flex items-center gap-2">
+                          <td colSpan={canEditRepo ? 5 : 4} className="py-2.5 px-3 flex items-center gap-2">
                             <Folder className="w-4 h-4 text-blue-400" />
                             <span>..</span>
                           </td>
@@ -1616,7 +2187,7 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
 
                       {treeData.entries.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="py-8 text-center text-slate-500">
+                          <td colSpan={canEditRepo ? 5 : 4} className="py-8 text-center text-slate-500">
                             Folder ini kosong. Tarik file atau folder ke sini untuk mengunggah.
                           </td>
                         </tr>
@@ -1659,6 +2230,70 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                             <td className="py-2 px-3 text-slate-500 text-right whitespace-nowrap font-sans">
                               {entry.commit?.time_ago || '-'}
                             </td>
+                            {canEditRepo && (
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <div className="flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
+                                  {entry.type === 'file' && (
+                                    <>
+                                      {entry.name.toLowerCase().endsWith('.zip') && (
+                                        <button
+                                          onClick={() => openExtractZipModal(entry.path, entry.name)}
+                                          className="p-1 rounded text-emerald-400 hover:text-emerald-300 hover:bg-emerald-950/50"
+                                          title="Ekstrak isi file ZIP ini di dalam repository"
+                                        >
+                                          <PackageOpen className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                      <button
+                                        onClick={async () => {
+                                          await openFile(entry.path)
+                                          setEditFilePath(entry.path)
+                                          setCommitMsg('')
+                                          setIsEditing(true)
+                                        }}
+                                        className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
+                                        title="Edit file di browser"
+                                      >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                      </button>
+                                      <a
+                                        href={`/api/repositories/${encodeURIComponent(selectedRepo)}/raw?path=${encodeURIComponent(
+                                          entry.path
+                                        )}&download=1`}
+                                        download
+                                        className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
+                                        title="Unduh file"
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                      </a>
+                                    </>
+                                  )}
+                                  <button
+                                    onClick={() => {
+                                      setRenameTarget({ path: entry.path, name: entry.name, isDir: entry.type === 'dir' })
+                                      setNewRenamedPath(entry.path)
+                                      setRenameCommitMsg('')
+                                      setShowRenameModal(true)
+                                    }}
+                                    className="p-1 rounded text-slate-400 hover:text-emerald-400 hover:bg-slate-800"
+                                    title={entry.type === 'dir' ? 'Ganti nama folder' : 'Ganti nama file'}
+                                  >
+                                    <Tag className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setDeleteTarget({ path: entry.path, name: entry.name, isDir: entry.type === 'dir' })
+                                      setDeleteCommitMsg('')
+                                      setShowDeleteModal(true)
+                                    }}
+                                    className="p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-950/40"
+                                    title={entry.type === 'dir' ? 'Hapus folder beserta seluruh isinya' : 'Hapus file'}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            )}
                           </tr>
                         ))
                       )}
@@ -1709,6 +2344,8 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                 onClick={() => {
                   setShowUploadModal(false)
                   setUploadItems([])
+                  setUploadModalError('')
+                  setUploadProgress(null)
                 }}
                 className="text-slate-400 hover:text-white"
               >
@@ -1752,6 +2389,76 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
               ))}
             </div>
 
+            {uploadItems.some(i => i.file.name.toLowerCase().endsWith('.zip')) && (
+              <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-800/60 space-y-2 text-xs">
+                <label className="flex items-start gap-2 cursor-pointer text-emerald-200 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={extractZipOnUpload}
+                    onChange={e => setExtractZipOnUpload(e.target.checked)}
+                    className="mt-0.5 accent-emerald-500"
+                  />
+                  <span>
+                    Ekstrak file <code className="font-mono text-emerald-300">.zip</code> secara otomatis di dalam repository
+                  </span>
+                </label>
+                {extractZipOnUpload ? (
+                  <div className="pl-5 space-y-1.5 text-[11px] text-slate-300">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!keepZipAfterExtract}
+                        onChange={e => setKeepZipAfterExtract(!e.target.checked)}
+                        className="accent-emerald-500"
+                      />
+                      <span>Hapus file .zip setelah selesai diekstrak (rekomendasi)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={stripZipRootOnUpload}
+                        onChange={e => setStripZipRootOnUpload(e.target.checked)}
+                        className="accent-emerald-500"
+                      />
+                      <span>Keluarkan isi folder pembungkus tunggal (jika ZIP berisi 1 folder root)</span>
+                    </label>
+                    <p className="text-[10px] text-emerald-300/80">
+                      File besar otomatis dipecah per 768 KB &amp; dikirim paralel dengan retry otomatis agar mendukung ukuran hingga bergiga-giga tanpa terkena batas server/tunnel.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="pl-5 text-[11px] text-slate-400">
+                    Jika tidak dicentang, file .zip akan disimpan sebagai arsip di repository (bisa diekstrak nanti dengan tombol Ekstrak).
+                  </p>
+                )}
+              </div>
+            )}
+
+            {uploadModalError && (
+              <div className="p-2.5 rounded-lg bg-red-950/60 border border-red-800 text-red-300 text-xs leading-relaxed">
+                {uploadModalError}
+              </div>
+            )}
+
+            {uploadProgress && (
+              <div className="space-y-1.5 text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900 rounded-lg p-2.5">
+                <div className="flex justify-between gap-2">
+                  <span className="truncate">{uploadProgress.label}</span>
+                  <span className="font-mono shrink-0">
+                    {formatBytes(uploadProgress.doneBytes)} / {formatBytes(uploadProgress.totalBytes)} ({Math.min(100, Math.round((uploadProgress.doneBytes / uploadProgress.totalBytes) * 100))}%)
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-500 transition-all"
+                    style={{
+                      width: `${Math.min(100, Math.round((uploadProgress.doneBytes / uploadProgress.totalBytes) * 100))}%`
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <form onSubmit={handleUploadSubmit} className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-slate-400 mb-1">Pesan Commit</label>
@@ -1771,6 +2478,8 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                   onClick={() => {
                     setShowUploadModal(false)
                     setUploadItems([])
+                    setUploadModalError('')
+                    setUploadProgress(null)
                   }}
                   className="px-4 py-2 text-xs text-slate-400 hover:text-white"
                 >
@@ -1781,7 +2490,112 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                   disabled={actionBusy}
                   className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                 >
-                  {actionBusy ? 'Mengunggah & Commit...' : 'Commit changes'}
+                  {actionBusy
+                    ? 'Memproses...'
+                    : extractZipOnUpload && uploadItems.some(i => i.file.name.toLowerCase().endsWith('.zip'))
+                    ? 'Upload, Ekstrak & Commit'
+                    : 'Commit changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: EXTRACT EXISTING ZIP INSIDE REPOSITORY */}
+      {showExtractZipModal && extractZipTarget && selectedRepo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <PackageOpen className="w-5 h-5 text-emerald-400" />
+                <h3 className="font-semibold text-sm">Ekstrak Arsip ZIP di Repository</h3>
+              </div>
+              <button
+                onClick={() => {
+                  setShowExtractZipModal(false)
+                  setExtractZipTarget(null)
+                }}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExtractZipSubmit} className="space-y-3">
+              <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs">
+                <span className="text-slate-400">File arsip: </span>
+                <span className="font-mono text-emerald-400 font-semibold">{selectedRepo}/{extractZipTarget.path}</span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Folder Tujuan Ekstraksi (kosongkan untuk root repository)
+                </label>
+                <input
+                  type="text"
+                  value={extractDestPath}
+                  onChange={e => setExtractDestPath(e.target.value)}
+                  placeholder="misal: src atau backend (kosong = root)"
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-2 p-3 rounded-lg bg-slate-950/70 border border-slate-800 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={extractDeleteZip}
+                    onChange={e => setExtractDeleteZip(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>Hapus file .zip setelah selesai diekstrak</span>
+                </label>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={extractStripRoot}
+                    onChange={e => setExtractStripRoot(e.target.checked)}
+                    className="mt-0.5 accent-emerald-500"
+                  />
+                  <span>
+                    Keluarkan isi folder pembungkus tunggal
+                    <span className="block text-[10px] text-slate-500">
+                      Contoh: jika ZIP berisi 1 folder <code className="font-mono">my-app/index.js</code>, langsung diekstrak menjadi <code className="font-mono">index.js</code>.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">Pesan Commit</label>
+                <input
+                  type="text"
+                  value={extractCommitMsg}
+                  onChange={e => setExtractCommitMsg(e.target.value)}
+                  placeholder={`Extract ${extractZipTarget.name}`}
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                  required
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExtractZipModal(false)
+                    setExtractZipTarget(null)
+                  }}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {actionBusy ? 'Mengekstrak...' : 'Ekstrak & Commit'}
                 </button>
               </div>
             </form>
@@ -2205,6 +3019,290 @@ export default function GitHubRepoManager({ api, xsrf, initialRepo, onOpenProjec
                 <span>{execBusy ? 'Mengeksekusi...' : 'Eksekusi ke Database'}</span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CREATE NEW FOLDER */}
+      {showNewFolderModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="w-5 h-5 text-blue-400" />
+                <h3 className="font-semibold text-sm">Buat Folder Baru</h3>
+              </div>
+              <button
+                onClick={() => setShowNewFolderModal(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateFolderSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Lokasi: <span className="font-mono text-slate-200">{selectedRepo}/{currentPath ? currentPath + '/' : ''}</span>
+                </label>
+                <input
+                  type="text"
+                  placeholder="misal: queries, migrations, backend/api"
+                  value={newFolderName}
+                  onChange={e => setNewFolderName(e.target.value)}
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-emerald-500 focus:outline-none"
+                  autoFocus
+                  required
+                />
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Folder akan otomatis diinisialisasi dengan file <span className="text-slate-300 font-mono">.gitkeep</span> agar tercatat di Git.
+              </p>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowNewFolderModal(false)}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy || !newFolderName.trim()}
+                  className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {actionBusy ? 'Membuat...' : 'Buat Folder'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: RENAME FILE OR FOLDER */}
+      {showRenameModal && renameTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Tag className="w-5 h-5 text-emerald-400" />
+                <h3 className="font-semibold text-sm">
+                  Ganti Nama {renameTarget.isDir ? 'Folder' : 'File'}
+                </h3>
+              </div>
+              <button
+                onClick={() => {
+                  setShowRenameModal(false)
+                  setRenameTarget(null)
+                }}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRenameSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Nama / Path Sekarang
+                </label>
+                <input
+                  type="text"
+                  value={renameTarget.path}
+                  disabled
+                  className="w-full rounded-md border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs font-mono text-slate-400 cursor-not-allowed"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Nama / Path Baru
+                </label>
+                <input
+                  type="text"
+                  value={newRenamedPath}
+                  onChange={e => setNewRenamedPath(e.target.value)}
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-emerald-500 focus:outline-none"
+                  autoFocus
+                  required
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Anda juga dapat memindahkan file ke folder lain dengan mengubah path (misal: <span className="font-mono text-slate-400">subfolder/file.sql</span>).
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Pesan Commit (Opsional)
+                </label>
+                <input
+                  type="text"
+                  placeholder={`Rename ${renameTarget.name}`}
+                  value={renameCommitMsg}
+                  onChange={e => setRenameCommitMsg(e.target.value)}
+                  className="w-full rounded-md border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowRenameModal(false)
+                    setRenameTarget(null)
+                  }}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy || !newRenamedPath.trim() || newRenamedPath.trim() === renameTarget.path}
+                  className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {actionBusy ? 'Menyimpan...' : 'Ganti Nama'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE FILE OR FOLDER */}
+      {showDeleteModal && deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-red-900/50 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-red-400">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="font-semibold text-sm">
+                  Hapus {deleteTarget.isDir ? 'Folder' : 'File'}
+                </h3>
+              </div>
+              <button
+                onClick={() => {
+                  setShowDeleteModal(false)
+                  setDeleteTarget(null)
+                }}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleDeleteSubmit} className="space-y-3">
+              <div className="p-3 rounded-lg bg-red-950/30 border border-red-900/40 text-xs text-red-200">
+                Apakah Anda yakin ingin menghapus {deleteTarget.isDir ? 'folder' : 'file'}{' '}
+                <strong className="font-mono text-white underline">{deleteTarget.path}</strong>?
+                {deleteTarget.isDir && (
+                  <p className="mt-1 text-red-300 font-semibold">
+                    ⚠️ Seluruh file dan subfolder di dalamnya akan ikut terhapus!
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Pesan Commit (Opsional)
+                </label>
+                <input
+                  type="text"
+                  placeholder={`Delete ${deleteTarget.name}`}
+                  value={deleteCommitMsg}
+                  onChange={e => setDeleteCommitMsg(e.target.value)}
+                  className="w-full rounded-md border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeleteModal(false)
+                    setDeleteTarget(null)
+                  }}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="rounded-md bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  {actionBusy ? 'Menghapus...' : `Hapus ${deleteTarget.isDir ? 'Folder' : 'File'}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE REPOSITORY */}
+      {showDeleteRepoModal && selectedRepo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-red-900/60 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-red-400">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="font-semibold text-sm">Hapus Repository</h3>
+              </div>
+              <button
+                onClick={() => {
+                  setShowDeleteRepoModal(false)
+                  setDeleteRepoConfirmName('')
+                }}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleDeleteRepoSubmit} className="space-y-3">
+              <div className="p-3 rounded-lg bg-red-950/40 border border-red-900/50 text-xs text-red-200 space-y-1">
+                <p className="font-bold text-red-300">Tindakan ini tidak dapat dibatalkan!</p>
+                <p>
+                  Repository <span className="font-mono text-white font-bold">{selectedRepo}</span> beserta seluruh riwayat commit, branch, dan file di dalamnya akan dihapus secara permanen dari server.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Ketik <span className="font-mono text-red-400 font-bold">{selectedRepo}</span> untuk mengonfirmasi:
+                </label>
+                <input
+                  type="text"
+                  value={deleteRepoConfirmName}
+                  onChange={e => setDeleteRepoConfirmName(e.target.value)}
+                  placeholder={selectedRepo}
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-red-500 focus:outline-none"
+                  autoFocus
+                  required
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeleteRepoModal(false)
+                    setDeleteRepoConfirmName('')
+                  }}
+                  className="px-4 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionBusy || deleteRepoConfirmName !== selectedRepo}
+                  className="rounded-md bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  {actionBusy ? 'Menghapus...' : 'Hapus Repository Selamanya'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

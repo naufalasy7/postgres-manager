@@ -66,14 +66,14 @@ class RepositoryController extends Controller
             abort(401, 'Unauthenticated');
         }
 
-        // Super Admin has full unrestricted access
-        if ($user->isSuperAdmin()) {
+        // Super Admin and Admin have full unrestricted access to all repositories
+        if ($user->isSuperAdmin() || $user->role === 'admin') {
             return;
         }
 
         $owner = $this->getRepoOwner($repoPath);
 
-        // Strict Isolation: Users (Admin / Operator) CANNOT access other users' repositories!
+        // Strict Isolation: Operators/users cannot access other users' repositories
         if ($owner !== $user->email) {
             abort(403, 'Akses ditolak: Repositori ini milik pengguna lain dan dilindungi.');
         }
@@ -129,7 +129,7 @@ class RepositoryController extends Controller
         return $full;
     }
 
-    protected function runGit(string $repoPath, array $args, ?string $userEmail = null): string
+    protected function runGit(string $repoPath, array $args, ?string $userEmail = null, int $timeout = 120): string
     {
         $gitArgs = ['git', '-C', $repoPath];
         if ($userEmail) {
@@ -141,7 +141,7 @@ class RepositoryController extends Controller
         }
         $cmd = array_merge($gitArgs, $args);
         $process = new Process($cmd);
-        $process->setTimeout(60);
+        $process->setTimeout($timeout);
         $process->run();
 
         if (!$process->isSuccessful()) {
@@ -159,15 +159,15 @@ class RepositoryController extends Controller
 
         $user = auth()->user();
         $isSuper = $user?->isSuperAdmin() ?? false;
+        $isAdmin = ($user?->role === 'admin') || $isSuper;
         $userEmail = $user?->email;
 
         foreach ($dirs as $dir) {
             $name = basename($dir);
             $repoOwner = $this->getRepoOwner($dir);
 
-            // STRICT PRIVACY & ISOLATION:
-            // Non-superadmin users CANNOT see repositories belonging to Super Admin or other users!
-            if (!$isSuper && $repoOwner !== $userEmail) {
+            // Admins & Super Admins see all repositories. Operators only see their own.
+            if (!$isAdmin && $repoOwner !== $userEmail) {
                 continue;
             }
 
@@ -236,7 +236,7 @@ class RepositoryController extends Controller
                 'last_commit' => $lastCommit,
                 'owner' => $repoOwner,
                 'is_owner' => ($repoOwner === $userEmail),
-                'can_edit' => ($isSuper || ($repoOwner === $userEmail && $user?->role !== 'user')),
+                'can_edit' => ($isAdmin || ($repoOwner === $userEmail && $user?->role !== 'user')),
                 'linked_project' => $linkedProject ? [
                     'id' => $linkedProject->id,
                     'name' => $linkedProject->name,
@@ -284,6 +284,9 @@ class RepositoryController extends Controller
 
             // Record repository owner
             $this->setRepoOwner($repoPath, $userEmail);
+            try {
+                $this->runGit($repoPath, ['config', 'core.fileMode', 'false']);
+            } catch (\Throwable $e) {}
         } catch (\Throwable $e) {
             return response()->json(['message' => 'Failed to initialize git repository: ' . $e->getMessage()], 500);
         }
@@ -298,6 +301,31 @@ class RepositoryController extends Controller
             'can_edit' => true,
             'message' => 'Repository created successfully.',
         ], 201);
+    }
+
+    public function destroy(Request $r, string $repo)
+    {
+        $repoPath = $this->resolveRepoPath($repo, true);
+        $user = $r->user();
+        if ($user && $user->role === 'user') {
+            return response()->json(['message' => 'Role Operator tidak diizinkan menghapus repositori.'], 403);
+        }
+
+        try {
+            DB::table('projects')->where('repository', $repo)->update([
+                'repository' => null,
+                'updated_at' => now(),
+            ]);
+        } catch (\Throwable $e) {}
+
+        File::deleteDirectory($repoPath);
+
+        Audit::log('repository.destroy', $repo, 'ok');
+
+        return response()->json([
+            'message' => "Repository '{$repo}' berhasil dihapus secara permanen.",
+            'repo' => $repo,
+        ]);
     }
 
     public function tree(Request $r, string $repo)
@@ -418,8 +446,18 @@ class RepositoryController extends Controller
         $mime = mime_content_type($fullPath) ?: 'text/plain';
         $isBinary = false;
 
-        // Check binary if mime is binary or contains null bytes
-        if (str_starts_with($mime, 'image/') || str_starts_with($mime, 'video/') || str_starts_with($mime, 'audio/') || str_contains($mime, 'octet-stream') || str_contains($mime, 'pdf') || str_contains($mime, 'zip')) {
+        $ext = strtolower(pathinfo($fullPath, PATHINFO_EXTENSION));
+        $textExtensions = [
+            'txt', 'md', 'sql', 'pgsql', 'py', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx',
+            'json', 'json5', 'env', 'yml', 'yaml', 'ini', 'conf', 'cfg', 'sh', 'bash',
+            'zsh', 'css', 'scss', 'html', 'htm', 'xml', 'svg', 'csv', 'tsv', 'php',
+            'c', 'h', 'cpp', 'hpp', 'rs', 'go', 'java', 'properties', 'lock', 'toml',
+            'dockerfile', 'gitignore', 'gitattributes', 'editorconfig'
+        ];
+
+        if (in_array($ext, $textExtensions) || in_array(strtolower(basename($fullPath)), ['.env', '.gitignore', 'dockerfile', 'makefile', 'procfile'])) {
+            $isBinary = false;
+        } elseif (str_starts_with($mime, 'image/') || str_starts_with($mime, 'video/') || str_starts_with($mime, 'audio/') || str_contains($mime, 'octet-stream') || str_contains($mime, 'pdf') || str_contains($mime, 'zip') || str_contains($mime, 'tar') || str_contains($mime, 'gz')) {
             $isBinary = true;
         } else {
             $head = @file_get_contents($fullPath, false, null, 0, 8192);
@@ -509,8 +547,261 @@ class RepositoryController extends Controller
         return response()->download($tmpZip, "{$repo}.zip")->deleteFileAfterSend(true);
     }
 
+    protected function sanitizeUploadRelPath(string $relGiven): ?string
+    {
+        $relGiven = trim(str_replace('\\', '/', $relGiven), '/');
+        $rawParts = explode('/', $relGiven);
+
+        // Reject traversal or .git internals instead of stripping the segment
+        if (in_array('..', $rawParts, true) || in_array('.git', $rawParts, true)) {
+            return null;
+        }
+
+        $parts = array_values(array_filter($rawParts, function ($p) {
+            return $p !== '' && $p !== '.';
+        }));
+
+        return empty($parts) ? null : implode('/', $parts);
+    }
+
+    /**
+     * Ekstrak arsip ZIP dengan aman ke dalam repositori (mencegah Zip Slip, symlink escape, dan file sampah OS).
+     */
+    protected function extractZipArchive(
+        string $repoPath,
+        string $zipFullPath,
+        string $targetSubpath = '',
+        bool $stripRootFolder = false
+    ): array {
+        if (!class_exists(\ZipArchive::class)) {
+            throw new \RuntimeException('Ekstensi PHP ZipArchive tidak aktif di server.');
+        }
+
+        $zip = new \ZipArchive();
+        $openRes = $zip->open($zipFullPath);
+        if ($openRes !== true) {
+            throw new \RuntimeException("Gagal membuka file ZIP (kode error: {$openRes}). Pastikan file adalah arsip ZIP yang valid.");
+        }
+
+        @set_time_limit(0);
+        $targetDir = $this->safePath($repoPath, $targetSubpath);
+        $realRepo = realpath($repoPath) ?: $repoPath;
+
+        $entries = [];
+        $skipped = 0;
+        $totalFiles = 0;
+        $totalBytes = 0;
+        $maxFiles = 200000;
+        $freeDisk = @disk_free_space($repoPath);
+        $reserveBytes = 256 * 1024 * 1024; // Keep at least 256 MB free on disk
+        $maxTotalBytes = ($freeDisk !== false && $freeDisk > $reserveBytes)
+            ? (int)($freeDisk - $reserveBytes)
+            : (50 * 1024 * 1024 * 1024); // Fallback 50 GB if disk_free_space unavailable
+
+        try {
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $rawName = (string)$zip->getNameIndex($i);
+                $norm = str_replace('\\', '/', $rawName);
+
+                // Directory entries are created automatically when writing files
+                if ($norm === '' || str_ends_with($norm, '/')) {
+                    continue;
+                }
+
+                // Reject absolute paths or Windows drive prefixes
+                if (str_starts_with($norm, '/') || preg_match('/^[a-zA-Z]:\//', $norm)) {
+                    $skipped++;
+                    continue;
+                }
+
+                $rawParts = explode('/', trim($norm, '/'));
+
+                // Silently ignore macOS archive metadata
+                if (($rawParts[0] ?? '') === '__MACOSX' || end($rawParts) === '.DS_Store') {
+                    continue;
+                }
+
+                // Reject traversal, .git internals, and owner metadata
+                if (
+                    in_array('..', $rawParts, true)
+                    || in_array('.git', $rawParts, true)
+                    || ($rawParts[0] ?? '') === '.pgm_owner'
+                ) {
+                    $skipped++;
+                    continue;
+                }
+
+                // Skip symlinks stored inside the zip archive
+                $stat = $zip->statIndex($i);
+                if (is_array($stat) && isset($stat['external_attributes'])) {
+                    $unixMode = ($stat['external_attributes'] >> 16) & 0xF000;
+                    if ($unixMode === 0xA000) {
+                        $skipped++;
+                        continue;
+                    }
+                }
+
+                $cleanParts = array_values(array_filter($rawParts, fn($p) => $p !== '' && $p !== '.'));
+                if (empty($cleanParts)) {
+                    continue;
+                }
+
+                $totalFiles++;
+                $totalBytes += is_array($stat) ? (int)($stat['size'] ?? 0) : 0;
+                if ($totalFiles > $maxFiles) {
+                    throw new \RuntimeException("Isi arsip ZIP melebihi batas jumlah file ({$maxFiles} file).");
+                }
+                if ($totalBytes > $maxTotalBytes) {
+                    $availGb = round($maxTotalBytes / (1024 * 1024 * 1024), 2);
+                    throw new \RuntimeException("Total ukuran ekstrak ZIP melebihi sisa ruang disk yang aman ({$availGb} GB tersedia).");
+                }
+
+                $entries[] = [
+                    'index' => $i,
+                    'raw_name' => $rawName,
+                    'parts' => $cleanParts,
+                ];
+            }
+
+            if (empty($entries)) {
+                throw new \RuntimeException('Arsip ZIP kosong atau tidak memiliki file valid untuk diekstrak.');
+            }
+
+            $strippedRoot = null;
+            if ($stripRootFolder) {
+                $firstRoot = $entries[0]['parts'][0];
+                $allShareRoot = count($entries[0]['parts']) >= 2;
+                if ($allShareRoot) {
+                    foreach ($entries as $entry) {
+                        if (count($entry['parts']) < 2 || $entry['parts'][0] !== $firstRoot) {
+                            $allShareRoot = false;
+                            break;
+                        }
+                    }
+                }
+                if ($allShareRoot) {
+                    $strippedRoot = $firstRoot;
+                    foreach ($entries as &$entry) {
+                        array_shift($entry['parts']);
+                    }
+                    unset($entry);
+                }
+            }
+
+            if (!is_dir($targetDir)) {
+                File::makeDirectory($targetDir, 0775, true, true);
+            }
+
+            $extractedFiles = [];
+            foreach ($entries as $entry) {
+                $relInTarget = implode('/', $entry['parts']);
+                $fullRel = ltrim(($targetSubpath !== '' ? ($targetSubpath . '/' . $relInTarget) : $relInTarget), '/');
+                $destFile = $repoPath . '/' . $fullRel;
+                $destDir = dirname($destFile);
+
+                if (!is_dir($destDir)) {
+                    File::makeDirectory($destDir, 0775, true, true);
+                }
+
+                $realDestDir = realpath($destDir);
+                if ($realDestDir === false || !str_starts_with($realDestDir, $realRepo)) {
+                    $skipped++;
+                    continue;
+                }
+
+                $in = $zip->getStream($entry['raw_name']);
+                if ($in === false) {
+                    $skipped++;
+                    continue;
+                }
+
+                $out = fopen($destFile, 'wb');
+                if ($out === false) {
+                    fclose($in);
+                    throw new \RuntimeException("Gagal menulis file hasil ekstraksi: {$fullRel}");
+                }
+
+                while (!feof($in)) {
+                    $chunk = fread($in, 65536);
+                    if ($chunk === false) {
+                        break;
+                    }
+                    if ($chunk !== '') {
+                        fwrite($out, $chunk);
+                    }
+                }
+                fclose($in);
+                fclose($out);
+
+                $extractedFiles[] = $fullRel;
+            }
+
+            if (empty($extractedFiles)) {
+                throw new \RuntimeException('Tidak ada file valid yang berhasil diekstrak dari arsip ZIP.');
+            }
+
+            return [
+                'files' => $extractedFiles,
+                'skipped' => $skipped,
+                'stripped_root' => $strippedRoot,
+            ];
+        } finally {
+            $zip->close();
+        }
+    }
+
+    protected function finalizeUpload(
+        string $repo,
+        string $repoPath,
+        array $savedFiles,
+        string $commitMsg,
+        string $userEmail,
+        bool $deferCommit,
+        array $extraMeta = []
+    ) {
+        @set_time_limit(0);
+        try {
+            foreach (array_chunk($savedFiles, 200) as $chunk) {
+                $this->runGit($repoPath, array_merge(['add', '--'], $chunk), $userEmail, 3600);
+            }
+        } catch (\Throwable $e) {}
+
+        $filesCount = count($savedFiles);
+        $filesPreview = array_slice($savedFiles, 0, 200);
+
+        if ($deferCommit) {
+            return response()->json(array_merge([
+                'message' => 'Batch uploaded and staged.',
+                'files' => $filesPreview,
+                'files_count' => $filesCount,
+                'deferred' => true,
+            ], $extraMeta));
+        }
+
+        try {
+            $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail, 3600);
+        } catch (\Throwable $e) {
+            // Commit might fail if nothing changed
+        }
+
+        Audit::log('repository.upload', "{$repo}: " . implode(', ', array_slice($savedFiles, 0, 10)) . ($filesCount > 10 ? " (+{$filesCount} total)" : ''));
+        $this->triggerAutoDeploy($repo);
+
+        $extractedDisplayCount = (int)($extraMeta['extracted_count'] ?? $filesCount);
+        $defaultMsg = !empty($extraMeta['extracted'])
+            ? "Berhasil mengunggah dan mengekstrak {$extractedDisplayCount} file ke repository" . (!empty($extraMeta['kept_zip']) ? ' (file ZIP disimpan).' : '.')
+            : 'Files and folders uploaded and committed successfully.';
+
+        return response()->json(array_merge([
+            'message' => $extraMeta['message'] ?? $defaultMsg,
+            'files' => $filesPreview,
+            'files_count' => $filesCount,
+        ], $extraMeta));
+    }
+
     public function upload(Request $r, string $repo)
     {
+        @set_time_limit(0);
         $repoPath = $this->resolveRepoPath($repo, true);
         $subpath = trim((string)$r->input('path', ''), '/');
         $targetDir = $this->safePath($repoPath, $subpath);
@@ -540,30 +831,191 @@ class RepositoryController extends Controller
             $relativePaths = [];
         }
 
-        $commitMsg = trim((string)$r->input('commit_message', ''));
-        if (empty($commitMsg)) {
+        $deferCommit = filter_var($r->input('defer_commit', false), FILTER_VALIDATE_BOOLEAN);
+        $extractZip = filter_var($r->input('extract_zip', false), FILTER_VALIDATE_BOOLEAN);
+        $keepZip = filter_var($r->input('keep_zip', false), FILTER_VALIDATE_BOOLEAN);
+        $stripRootFolder = filter_var($r->input('strip_root_folder', false), FILTER_VALIDATE_BOOLEAN);
+
+        $rawCommitMsg = trim((string)$r->input('commit_message', ''));
+        $hasCustomCommitMsg = $rawCommitMsg !== '';
+        $commitMsg = $rawCommitMsg;
+        if (!$hasCustomCommitMsg) {
             $count = count($files);
             $commitMsg = $count === 1 ? 'Add file via upload' : "Add {$count} files via upload";
         }
 
         $userEmail = $r->user()?->email ?? 'admin@localhost';
+        $totalChunks = (int)$r->input('total_chunks', 1);
+
+        // Handle chunked upload for large individual files (e.g. large .zip or assets)
+        if ($totalChunks > 1) {
+            $chunkIndex = (int)$r->input('chunk_index', 0);
+            $uploadId = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$r->input('upload_id', ''));
+            $chunkFile = $files[0] ?? null;
+
+            if ($uploadId === '' || $chunkIndex < 0 || $chunkIndex >= $totalChunks) {
+                return response()->json(['message' => 'Invalid chunk metadata.'], 422);
+            }
+            if (!$chunkFile || !$chunkFile->isValid()) {
+                $err = $chunkFile ? $chunkFile->getErrorMessage() : 'Missing chunk';
+                return response()->json(['message' => 'Chunk upload failed: ' . $err], 422);
+            }
+
+            $relGiven = (string)($relativePaths[0] ?? $r->input('relative_path', $chunkFile->getClientOriginalName()));
+            $safeRelPath = $this->sanitizeUploadRelPath($relGiven);
+            if ($safeRelPath === null) {
+                return response()->json(['message' => 'Invalid relative file path.'], 422);
+            }
+
+            $chunkDir = storage_path('app/upload_chunks/' . $uploadId);
+            if (!is_dir($chunkDir)) {
+                @mkdir($chunkDir, 0775, true);
+            }
+            if (!is_dir($chunkDir)) {
+                return response()->json(['message' => 'Failed to create upload chunk directory.'], 500);
+            }
+            $chunkFile->move($chunkDir, 'part_' . $chunkIndex);
+
+            if ($chunkIndex < $totalChunks - 1) {
+                return response()->json([
+                    'message' => 'Chunk received.',
+                    'chunk_index' => $chunkIndex,
+                    'total_chunks' => $totalChunks,
+                    'completed' => false,
+                ]);
+            }
+
+            $fullRel = ltrim(($subpath ? ($subpath . '/' . $safeRelPath) : $safeRelPath), '/');
+            $isZipFile = strtolower(pathinfo($safeRelPath, PATHINFO_EXTENSION)) === 'zip';
+            $shouldExtract = $extractZip && $isZipFile;
+            $assembledTemp = $chunkDir . '/assembled.bin';
+
+            $out = fopen($assembledTemp, 'wb');
+            if ($out === false) {
+                File::deleteDirectory($chunkDir);
+                return response()->json(['message' => 'Failed to assemble uploaded chunks.'], 500);
+            }
+
+            for ($i = 0; $i < $totalChunks; $i++) {
+                $partPath = $chunkDir . '/part_' . $i;
+                if (!is_file($partPath)) {
+                    fclose($out);
+                    File::deleteDirectory($chunkDir);
+                    return response()->json(['message' => "Missing upload chunk {$i}."], 422);
+                }
+                $in = fopen($partPath, 'rb');
+                if ($in !== false) {
+                    $copied = stream_copy_to_stream($in, $out);
+                    fclose($in);
+                    if ($copied === false) {
+                        fclose($out);
+                        File::deleteDirectory($chunkDir);
+                        return response()->json(['message' => "Failed writing chunk {$i} (cek ruang disk server)."], 507);
+                    }
+                    @unlink($partPath);
+                }
+            }
+            fclose($out);
+
+            if ($shouldExtract) {
+                $zipParent = dirname($fullRel);
+                $extractTargetSub = ($zipParent === '.' || $zipParent === '') ? '' : trim($zipParent, '/');
+
+                try {
+                    $extractRes = $this->extractZipArchive($repoPath, $assembledTemp, $extractTargetSub, $stripRootFolder);
+                } catch (\Throwable $e) {
+                    File::deleteDirectory($chunkDir);
+                    return response()->json(['message' => 'Gagal mengekstrak ZIP: ' . $e->getMessage()], 422);
+                }
+
+                $savedFiles = $extractRes['files'];
+                if ($keepZip) {
+                    $destFile = $repoPath . '/' . $fullRel;
+                    $destDir = dirname($destFile);
+                    if (!is_dir($destDir)) {
+                        File::makeDirectory($destDir, 0775, true, true);
+                    }
+                    if (!@rename($assembledTemp, $destFile)) {
+                        @copy($assembledTemp, $destFile);
+                    }
+                    $savedFiles[] = $fullRel;
+                }
+                File::deleteDirectory($chunkDir);
+
+                $extractedCount = count($extractRes['files']);
+                if (!$hasCustomCommitMsg) {
+                    $commitMsg = 'Extract ' . basename($safeRelPath) . " ({$extractedCount} files)";
+                }
+
+                return $this->finalizeUpload($repo, $repoPath, $savedFiles, $commitMsg, $userEmail, $deferCommit, [
+                    'extracted' => true,
+                    'extracted_count' => $extractedCount,
+                    'stripped_root' => $extractRes['stripped_root'],
+                    'kept_zip' => $keepZip,
+                ]);
+            }
+
+            $destFile = $repoPath . '/' . $fullRel;
+            $destDir = dirname($destFile);
+            if (!is_dir($destDir)) {
+                File::makeDirectory($destDir, 0775, true, true);
+            }
+            if (!@rename($assembledTemp, $destFile)) {
+                if (!@copy($assembledTemp, $destFile)) {
+                    File::deleteDirectory($chunkDir);
+                    return response()->json(['message' => 'Failed to create destination file.'], 500);
+                }
+            }
+            File::deleteDirectory($chunkDir);
+
+            return $this->finalizeUpload($repo, $repoPath, [$fullRel], $commitMsg, $userEmail, $deferCommit);
+        }
+
         $savedFiles = [];
+        $uploadErrors = [];
+        $extractedCount = 0;
 
         foreach ($files as $idx => $file) {
-            if (!$file->isValid()) continue;
+            if (!$file->isValid()) {
+                $uploadErrors[] = $file->getClientOriginalName() . ': ' . $file->getErrorMessage();
+                continue;
+            }
 
-            $relGiven = $relativePaths[$idx] ?? $file->getClientOriginalName();
-            $relGiven = trim(str_replace('\\', '/', $relGiven), '/');
+            $relGiven = (string)($relativePaths[$idx] ?? $file->getClientOriginalName());
+            $safeRelPath = $this->sanitizeUploadRelPath($relGiven);
+            if ($safeRelPath === null) continue;
 
-            // Sanitize parts to prevent directory traversal
-            $parts = array_values(array_filter(explode('/', $relGiven), function ($p) {
-                return $p !== '' && $p !== '.' && $p !== '..' && $p !== '.git';
-            }));
-
-            if (empty($parts)) continue;
-
-            $safeRelPath = implode('/', $parts);
             $fullRel = ltrim(($subpath ? ($subpath . '/' . $safeRelPath) : $safeRelPath), '/');
+            $isZipFile = strtolower(pathinfo($safeRelPath, PATHINFO_EXTENSION)) === 'zip';
+
+            if ($extractZip && $isZipFile) {
+                $zipParent = dirname($fullRel);
+                $extractTargetSub = ($zipParent === '.' || $zipParent === '') ? '' : trim($zipParent, '/');
+
+                try {
+                    $realUploaded = $file->getRealPath();
+                    if (!$realUploaded || !is_file($realUploaded)) {
+                        throw new \RuntimeException('File sementara ZIP tidak ditemukan.');
+                    }
+                    $extractRes = $this->extractZipArchive($repoPath, $realUploaded, $extractTargetSub, $stripRootFolder);
+                    $savedFiles = array_merge($savedFiles, $extractRes['files']);
+                    $extractedCount += count($extractRes['files']);
+
+                    if ($keepZip) {
+                        $destFile = $repoPath . '/' . $fullRel;
+                        $destDir = dirname($destFile);
+                        if (!is_dir($destDir)) {
+                            File::makeDirectory($destDir, 0775, true, true);
+                        }
+                        $file->move($destDir, basename($destFile));
+                        $savedFiles[] = $fullRel;
+                    }
+                } catch (\Throwable $e) {
+                    $uploadErrors[] = $file->getClientOriginalName() . ': ' . $e->getMessage();
+                }
+                continue;
+            }
+
             $destFile = $repoPath . '/' . $fullRel;
             $destDir = dirname($destFile);
 
@@ -573,27 +1025,102 @@ class RepositoryController extends Controller
 
             $file->move($destDir, basename($destFile));
             $savedFiles[] = $fullRel;
-
-            try {
-                $this->runGit($repoPath, ['add', $fullRel], $userEmail);
-            } catch (\Throwable $e) {}
         }
 
         if (empty($savedFiles)) {
-            return response()->json(['message' => 'No valid files were saved.'], 422);
+            $detail = !empty($uploadErrors) ? (' (' . implode('; ', array_slice($uploadErrors, 0, 3)) . ')') : '';
+            return response()->json(['message' => 'No valid files were saved.' . $detail], 422);
+        }
+
+        $extraMeta = [];
+        if ($extractedCount > 0) {
+            $extraMeta = [
+                'extracted' => true,
+                'extracted_count' => $extractedCount,
+                'kept_zip' => $keepZip,
+            ];
+            if (!$hasCustomCommitMsg) {
+                $commitMsg = "Extract uploaded ZIP ({$extractedCount} files)";
+            }
+        }
+
+        return $this->finalizeUpload($repo, $repoPath, $savedFiles, $commitMsg, $userEmail, $deferCommit, $extraMeta);
+    }
+
+    /**
+     * Ekstrak file .zip yang sudah berada di dalam repository.
+     */
+    public function extractZip(Request $r, string $repo)
+    {
+        @set_time_limit(0);
+        $d = $r->validate([
+            'path' => 'required|string',
+            'target_path' => 'nullable|string',
+            'delete_zip' => 'nullable|boolean',
+            'strip_root_folder' => 'nullable|boolean',
+            'commit_message' => 'nullable|string|max:255',
+        ]);
+
+        $repoPath = $this->resolveRepoPath($repo, true);
+        $zipRel = trim((string)$d['path'], '/');
+        $zipFullPath = $this->safePath($repoPath, $zipRel);
+
+        if (!is_file($zipFullPath)) {
+            return response()->json(['message' => "File ZIP '{$zipRel}' tidak ditemukan."], 404);
+        }
+
+        $targetSub = array_key_exists('target_path', $d) && $d['target_path'] !== null
+            ? trim((string)$d['target_path'], '/')
+            : (dirname($zipRel) === '.' ? '' : trim(dirname($zipRel), '/'));
+
+        $this->safePath($repoPath, $targetSub);
+
+        $deleteZip = array_key_exists('delete_zip', $d) ? (bool)$d['delete_zip'] : true;
+        $stripRoot = !empty($d['strip_root_folder']);
+
+        try {
+            $result = $this->extractZipArchive($repoPath, $zipFullPath, $targetSub, $stripRoot);
+        } catch (\Throwable $e) {
+            return response()->json(['message' => 'Gagal mengekstrak ZIP: ' . $e->getMessage()], 422);
+        }
+
+        $userEmail = $r->user()?->email ?? 'admin@localhost';
+        $zipName = basename($zipRel);
+        $extractedCount = count($result['files']);
+        $commitMsg = trim((string)($d['commit_message'] ?? ''));
+        if ($commitMsg === '') {
+            $commitMsg = "Extract {$zipName} ({$extractedCount} files)";
+        }
+
+        if ($deleteZip) {
+            try {
+                $this->runGit($repoPath, ['rm', '-f', '--ignore-unmatch', '--', $zipRel], $userEmail);
+            } catch (\Throwable $e) {}
+            if (file_exists($zipFullPath)) {
+                @unlink($zipFullPath);
+            }
         }
 
         try {
-            $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
+            foreach (array_chunk($result['files'], 200) as $chunk) {
+                $this->runGit($repoPath, array_merge(['add', '--'], $chunk), $userEmail, 3600);
+            }
+            $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail, 3600);
         } catch (\Throwable $e) {
             // Commit might fail if nothing changed
         }
 
-        Audit::log('repository.upload', "{$repo}: " . implode(', ', array_slice($savedFiles, 0, 10)) . (count($savedFiles) > 10 ? '...' : ''));
+        Audit::log('repository.extract_zip', "{$repo}/{$zipRel} -> " . ($targetSub !== '' ? $targetSub : '/') . " ({$extractedCount} files)");
         $this->triggerAutoDeploy($repo);
+
         return response()->json([
-            'message' => 'Files and folders uploaded and committed successfully.',
-            'files' => $savedFiles,
+            'message' => "Berhasil mengekstrak {$extractedCount} file dari '{$zipName}'" . ($deleteZip ? ' dan menghapus file ZIP.' : '.'),
+            'extracted_count' => $extractedCount,
+            'files' => array_slice($result['files'], 0, 200),
+            'target_path' => $targetSub,
+            'deleted_zip' => $deleteZip,
+            'stripped_root' => $result['stripped_root'],
+            'skipped' => $result['skipped'],
         ]);
     }
 
@@ -601,76 +1128,194 @@ class RepositoryController extends Controller
     {
         $d = $r->validate([
             'path' => 'required|string',
-            'content' => 'present|string',
+            'content' => 'nullable|string',
+            'new_path' => 'nullable|string',
             'commit_message' => 'nullable|string|max:255',
         ]);
 
         $repoPath = $this->resolveRepoPath($repo, true);
         $subpath = trim($d['path'], '/');
         $fullPath = $this->safePath($repoPath, $subpath);
+        $content = $d['content'] ?? '';
 
-        $dir = dirname($fullPath);
+        $newSub = !empty($d['new_path']) ? trim($d['new_path'], '/') : null;
+        $isRenaming = ($newSub && $newSub !== $subpath);
+
+        $targetSub = $isRenaming ? $newSub : $subpath;
+        $targetFullPath = $isRenaming ? $this->safePath($repoPath, $targetSub) : $fullPath;
+
+        $dir = dirname($targetFullPath);
         if (!is_dir($dir)) {
             File::makeDirectory($dir, 0775, true, true);
         }
 
         $isNew = !file_exists($fullPath);
-        file_put_contents($fullPath, $d['content']);
+        file_put_contents($targetFullPath, $content);
 
-        $filename = basename($fullPath);
+        $filename = basename($targetFullPath);
         $commitMsg = trim((string)($d['commit_message'] ?? ''));
         if (empty($commitMsg)) {
-            $commitMsg = $isNew ? "Create {$filename}" : "Update {$filename}";
+            if ($isRenaming) {
+                $commitMsg = "Rename " . basename($fullPath) . " to {$filename} and update";
+            } else {
+                $commitMsg = $isNew ? "Create {$filename}" : "Update {$filename}";
+            }
         }
 
         $userEmail = $r->user()?->email ?? 'admin@localhost';
         try {
-            $this->runGit($repoPath, ['add', $subpath], $userEmail);
+            if ($isRenaming && file_exists($fullPath)) {
+                try {
+                    $this->runGit($repoPath, ['rm', '-f', $subpath], $userEmail);
+                } catch (\Throwable $e) {
+                    @unlink($fullPath);
+                }
+            }
+            $this->runGit($repoPath, ['add', $targetSub], $userEmail);
             $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
         } catch (\Throwable $e) {
-            // If commit has nothing changed, it's ok
+            // Commit might fail if no changes
         }
 
-        Audit::log($isNew ? 'repository.file_create' : 'repository.file_edit', "{$repo}/{$subpath}");
+        Audit::log($isNew ? 'repository.file_create' : 'repository.file_edit', "{$repo}/{$targetSub}");
         $this->triggerAutoDeploy($repo);
         return response()->json([
-            'message' => 'File saved and committed successfully.',
+            'message' => 'File berhasil disimpan dan dicatat dalam commit.',
+            'path' => $targetSub,
+        ]);
+    }
+
+    public function createFolder(Request $r, string $repo)
+    {
+        $path = $r->input('path') ?? $r->query('path');
+        if (empty($path)) {
+            return response()->json(['message' => 'Path folder diperlukan.'], 422);
+        }
+
+        $repoPath = $this->resolveRepoPath($repo, true);
+        $subpath = trim((string)$path, '/');
+        $fullPath = $this->safePath($repoPath, $subpath);
+
+        if (file_exists($fullPath)) {
+            return response()->json(['message' => "Folder atau file '{$subpath}' sudah ada."], 422);
+        }
+
+        File::makeDirectory($fullPath, 0775, true, true);
+        file_put_contents($fullPath . '/.gitkeep', '');
+
+        $folderName = basename($fullPath);
+        $commitMsg = trim((string)($r->input('commit_message') ?? $r->query('commit_message') ?? "Create folder {$folderName}"));
+
+        $userEmail = $r->user()?->email ?? 'admin@localhost';
+        $relKeep = ltrim(($subpath ? ($subpath . '/.gitkeep') : '.gitkeep'), '/');
+        try {
+            $this->runGit($repoPath, ['add', $relKeep], $userEmail);
+            $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
+        } catch (\Throwable $e) {}
+
+        Audit::log('repository.create_folder', "{$repo}/{$subpath}");
+        return response()->json([
+            'message' => "Folder '{$subpath}' berhasil dibuat.",
             'path' => $subpath,
+        ]);
+    }
+
+    public function renameFile(Request $r, string $repo)
+    {
+        $oldPath = $r->input('old_path') ?? $r->query('old_path');
+        $newPath = $r->input('new_path') ?? $r->query('new_path');
+        if (empty($oldPath) || empty($newPath)) {
+            return response()->json(['message' => 'Path lama dan path baru diperlukan.'], 422);
+        }
+
+        $repoPath = $this->resolveRepoPath($repo, true);
+        $oldSub = trim((string)$oldPath, '/');
+        $newSub = trim((string)$newPath, '/');
+
+        $oldFull = $this->safePath($repoPath, $oldSub);
+        $newFull = $this->safePath($repoPath, $newSub);
+
+        if (!file_exists($oldFull)) {
+            return response()->json(['message' => "File atau folder '{$oldSub}' tidak ditemukan."], 404);
+        }
+        if (file_exists($newFull)) {
+            return response()->json(['message' => "Tujuan '{$newSub}' sudah ada."], 422);
+        }
+
+        $newDir = dirname($newFull);
+        if (!is_dir($newDir)) {
+            File::makeDirectory($newDir, 0775, true, true);
+        }
+
+        $commitMsg = trim((string)($r->input('commit_message') ?? $r->query('commit_message') ?? "Rename {$oldSub} to {$newSub}"));
+        $userEmail = $r->user()?->email ?? 'admin@localhost';
+
+        try {
+            $this->runGit($repoPath, ['mv', $oldSub, $newSub], $userEmail);
+            $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
+        } catch (\Throwable $e) {
+            rename($oldFull, $newFull);
+            try {
+                $this->runGit($repoPath, ['add', '-A'], $userEmail);
+                $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
+            } catch (\Throwable $e2) {}
+        }
+
+        Audit::log('repository.rename', "{$repo}: {$oldSub} -> {$newSub}");
+        $this->triggerAutoDeploy($repo);
+
+        return response()->json([
+            'message' => "Berhasil mengubah '{$oldSub}' menjadi '{$newSub}'.",
+            'old_path' => $oldSub,
+            'new_path' => $newSub,
         ]);
     }
 
     public function deleteFile(Request $r, string $repo)
     {
-        $d = $r->validate([
-            'path' => 'required|string',
-            'commit_message' => 'nullable|string|max:255',
-        ]);
+        $path = $r->input('path') ?? $r->query('path');
+        if (empty($path)) {
+            return response()->json(['message' => 'Path file atau folder yang akan dihapus diperlukan.'], 422);
+        }
 
         $repoPath = $this->resolveRepoPath($repo, true);
-        $subpath = trim($d['path'], '/');
+        $subpath = trim((string)$path, '/');
         $fullPath = $this->safePath($repoPath, $subpath);
 
         if (!file_exists($fullPath)) {
-            abort(404, 'File not found.');
+            return response()->json(['message' => "File atau folder '{$subpath}' tidak ditemukan."], 404);
         }
 
-        $filename = basename($fullPath);
-        $commitMsg = trim((string)($d['commit_message'] ?? ''));
+        $isDir = is_dir($fullPath);
+        $name = basename($fullPath);
+        $commitMsg = trim((string)($r->input('commit_message') ?? $r->query('commit_message') ?? ''));
         if (empty($commitMsg)) {
-            $commitMsg = "Delete {$filename}";
+            $commitMsg = $isDir ? "Delete folder {$name}" : "Delete {$name}";
         }
 
         $userEmail = $r->user()?->email ?? 'admin@localhost';
         try {
-            $this->runGit($repoPath, ['rm', '-f', $subpath], $userEmail);
+            $gitArgs = $isDir ? ['rm', '-rf', $subpath] : ['rm', '-f', $subpath];
+            $this->runGit($repoPath, $gitArgs, $userEmail);
             $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
         } catch (\Throwable $e) {
-            @unlink($fullPath);
+            if ($isDir) {
+                File::deleteDirectory($fullPath);
+            } else {
+                @unlink($fullPath);
+            }
+            try {
+                $this->runGit($repoPath, ['add', '-A'], $userEmail);
+                $this->runGit($repoPath, ['commit', '-m', $commitMsg], $userEmail);
+            } catch (\Throwable $e2) {}
         }
 
-        Audit::log('repository.file_delete', "{$repo}/{$subpath}");
+        Audit::log($isDir ? 'repository.dir_delete' : 'repository.file_delete', "{$repo}/{$subpath}");
         $this->triggerAutoDeploy($repo);
-        return response()->json(['message' => "File {$filename} deleted."]);
+        return response()->json([
+            'message' => ($isDir ? "Folder" : "File") . " '{$name}' berhasil dihapus.",
+            'path' => $subpath,
+        ]);
     }
 
     public function commits(Request $r, string $repo)
