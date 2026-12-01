@@ -118,10 +118,10 @@ Dibuat otomatis oleh `run.sh` (`/etc/nginx/sites-available/postgres-manager`). B
    - Operator (`user`) hanya bisa melihat & mengunduh; pembuatan/perubahan dikunci untuk Admin Terbatas & Super Admin.
 9. **Platform & IoT**: hubungkan database proyek ke Blynk, Zenoh (Zenoh-Pico/REST), atau MQTT memakai URL/token/topic. Tersedia uji koneksi, sinkronisasi manual, worker background, log real-time, dan webhook publik untuk menerima telemetri.
 10. **Ollama & AI Chat (Local LLM)**: buka tab **Ollama & AI Chat** di sidebar:
-    - **Streaming Chat Real-Time**: terhubung ke server Ollama lokal (default `http://127.0.0.1:11434`, mendukung model ringan seperti `qwen2.5:1.5b`) via Server-Sent Events (SSE).
-    - **Konteks Skema Database Proyek**: pilih proyek DB di toolbar agar LLM otomatis memahami daftar tabel, kolom, dan tipe data PostgreSQL Anda.
-    - **Eksekusi SQL Read-Only Aman**: setiap blok kode ```` ```sql ```` dari jawaban LLM dilengkapi tombol **Jalankan (Read-Only)** (`SELECT` / `WITH` / `EXPLAIN`, timeout 5 detik, dibatasi 100 baris).
-    - **Manajemen Model & Server**: nyalakan daemon Ollama dari UI, unduh model baru (`ollama pull` dengan progress bar), lihat detail, hapus model, dan ubah endpoint/model default.
+    - **Terhubung ke Seluruh Database & Repository**: pilih mode **Global** (seluruh database proyek, tabel, & repo), atau mode **Linked** untuk menghubungkan langsung ke Project DB dan/atau Repository tertentu (termasuk tombol cepat **Link Repo ↔ DB**).
+    - **Projects ala ChatGPT (`New Project` & `Delete Project`)**: kelola folder Project di sidebar, buat Project AI yang terhubung ke DB/Repo yang sudah ada atau buat **Project Database PostgreSQL baru** langsung dari modal, edit custom instructions, serta **Delete Project** (dengan opsi pengaman untuk ikut menghapus database PostgreSQL).
+    - **Streaming Chat & SQL Read-Only**: respons real-time dari Ollama (default `qwen2.5:1.5b`) + tombol **Jalankan (Read-Only)** pada blok kode ```` ```sql ````.
+    - **Manajemen Model & Server**: nyalakan daemon Ollama, `ollama pull` dengan progress bar, lihat detail, hapus model, dan atur endpoint/model default.
     - Lihat panduan lengkap di [OLLAMA_LLM_GUIDE.md](OLLAMA_LLM_GUIDE.md).
 
 ## 7. Pengembangan lokal

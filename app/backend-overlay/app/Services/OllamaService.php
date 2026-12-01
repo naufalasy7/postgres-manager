@@ -484,11 +484,265 @@ PHP;
             'project' => [
                 'id' => $project->id,
                 'name' => $project->name,
+                'slug' => $project->slug,
                 'db_name' => $project->db_name,
+                'repository' => $project->repository ?? null,
             ],
             'tables' => $structured,
             'schema_text' => implode("\n", $lines),
         ];
+    }
+
+    /**
+     * Build concise repository context (files, detected SQL/inline schemas, linked project).
+     */
+    public function getRepositoryContext(string $repo, User $user): array
+    {
+        $repo = trim($repo);
+        if (!preg_match('/^[A-Za-z0-9_.\-]+$/', $repo)) {
+            throw new \InvalidArgumentException('Nama repository tidak valid.');
+        }
+
+        $root = config('pgmanager.root') ?: base_path('../../');
+        $reposBase = rtrim($root, '/') . '/repositories';
+        $repoDir = $reposBase . '/' . $repo;
+        if (!is_dir($repoDir)) {
+            abort(404, "Repository '{$repo}' tidak ditemukan.");
+        }
+
+        $ownerFile = $repoDir . '/.pgm_owner';
+        $repoOwner = is_file($ownerFile) ? trim((string)@file_get_contents($ownerFile)) : 'nnaufalasyam7@gmail.com';
+        $isAdmin = $user->isSuperAdmin() || $user->role === 'admin';
+        if (!$isAdmin && $repoOwner !== $user->email) {
+            abort(403, 'Akses ditolak: Repository bukan milik Anda.');
+        }
+
+        $skip = ['.git', 'node_modules', 'vendor', '.venv', 'venv', '__pycache__', 'dist', 'build'];
+        $files = [];
+        try {
+            $dirIt = new \RecursiveDirectoryIterator($repoDir, \FilesystemIterator::SKIP_DOTS);
+            $filterIt = new \RecursiveCallbackFilterIterator($dirIt, function ($cur) use ($skip) {
+                return !($cur->isDir() && in_array($cur->getFilename(), $skip, true));
+            });
+            $it = new \RecursiveIteratorIterator($filterIt);
+            foreach ($it as $f) {
+                if ($f->isFile()) {
+                    $rel = ltrim(substr($f->getPathname(), strlen($repoDir)), '/');
+                    if (!str_starts_with($rel, '.pgm_')) {
+                        $files[] = $rel;
+                    }
+                    if (count($files) >= 60) {
+                        break;
+                    }
+                }
+            }
+            sort($files);
+        } catch (\Throwable) {
+        }
+
+        $inspector = app(RepoSchemaInspector::class);
+        $schemaInfo = $inspector->discover($repo);
+
+        $linkedProject = DB::table('projects as p')
+            ->join('project_databases as d', 'd.project_id', '=', 'p.id')
+            ->where('p.repository', $repo)
+            ->where('p.status', '!=', 'archived')
+            ->select('p.id', 'p.name', 'p.slug', 'd.db_name', 'p.created_by')
+            ->first();
+
+        $readmeSnippet = '';
+        foreach (['README.md', 'readme.md'] as $rf) {
+            if (is_file($repoDir . '/' . $rf)) {
+                $readmeSnippet = mb_substr(trim((string)@file_get_contents($repoDir . '/' . $rf)), 0, 700);
+                break;
+            }
+        }
+
+        $lines = ["Repository: {$repo}"];
+        if ($linkedProject) {
+            $lines[] = "Linked DB Project: {$linkedProject->name} (db: {$linkedProject->db_name}, slug: {$linkedProject->slug})";
+        } else {
+            $lines[] = "Linked DB Project: (belum terhubung ke database proyek)";
+        }
+        if (!empty($files)) {
+            $lines[] = "Files (" . count($files) . (count($files) >= 60 ? '+' : '') . "): " . implode(', ', array_slice($files, 0, 35));
+        }
+        if ($schemaInfo['has_schema']) {
+            $srcList = array_map(fn($s) => "{$s['path']} [" . implode(',', $s['tables']) . "]", $schemaInfo['sources']);
+            $lines[] = "Detected Schema Sources: " . implode('; ', $srcList);
+            $lines[] = "Detected Tables: " . implode(', ', $schemaInfo['tables']);
+        }
+        if ($readmeSnippet !== '') {
+            $lines[] = "README summary:\n" . $readmeSnippet;
+        }
+
+        return [
+            'repo' => $repo,
+            'files' => $files,
+            'tables' => $schemaInfo['tables'] ?? [],
+            'has_schema' => (bool)($schemaInfo['has_schema'] ?? false),
+            'sources' => array_map(fn($s) => ['path' => $s['path'], 'kind' => $s['kind'], 'tables' => $s['tables']], $schemaInfo['sources'] ?? []),
+            'linked_project' => $linkedProject,
+            'repo_text' => implode("\n", $lines),
+        ];
+    }
+
+    /**
+     * Build global overview context of all accessible PostgreSQL project databases & repositories.
+     */
+    public function getGlobalSystemContext(User $user): array
+    {
+        $isSuper = $user->isSuperAdmin();
+        $isAdmin = $isSuper || $user->role === 'admin';
+
+        $projQ = DB::table('projects as p')
+            ->join('project_databases as d', 'd.project_id', '=', 'p.id')
+            ->join('database_connections as c', 'c.project_id', '=', 'p.id')
+            ->select('p.id', 'p.name', 'p.slug', 'p.repository', 'p.status', 'p.deploy_status', 'p.deploy_port', 'p.created_by', 'd.db_name', 'd.db_user', 'c.host', 'c.port', 'c.username', 'c.password_encrypted')
+            ->orderBy('p.name');
+
+        if (!$isSuper) {
+            $projQ->where('p.created_by', $user->id);
+        }
+        $projects = $projQ->get();
+
+        $projectSummaries = [];
+        $projLines = [];
+        foreach ($projects as $p) {
+            $tableList = [];
+            try {
+                $pw = Crypt::decryptString($p->password_encrypted);
+                $pdo = new PDO("pgsql:host={$p->host};port={$p->port};dbname={$p->db_name}", $p->username, $pw, [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_TIMEOUT => 2,
+                ]);
+                $tbls = $pdo->query("
+                    SELECT table_name, string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) AS cols
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                    GROUP BY table_name
+                    ORDER BY table_name
+                    LIMIT 12
+                ")->fetchAll(PDO::FETCH_ASSOC);
+                foreach ($tbls as $t) {
+                    $tableList[] = "{$t['table_name']}(" . mb_substr((string)$t['cols'], 0, 140) . ")";
+                }
+            } catch (\Throwable) {
+            }
+
+            $repoTag = $p->repository ? " | repo={$p->repository}" : " | repo=(none)";
+            $tblTag = !empty($tableList) ? " | tables: " . implode('; ', $tableList) : " | tables: (kosong)";
+            $projLines[] = "- [Project #{$p->id}] {$p->name} (slug={$p->slug}, db={$p->db_name}, status={$p->status}{$repoTag}){$tblTag}";
+            $projectSummaries[] = [
+                'id' => $p->id,
+                'name' => $p->name,
+                'slug' => $p->slug,
+                'db_name' => $p->db_name,
+                'repository' => $p->repository,
+                'tables_count' => count($tableList),
+            ];
+        }
+
+        // Accessible repositories
+        $root = config('pgmanager.root') ?: base_path('../../');
+        $reposBase = rtrim($root, '/') . '/repositories';
+        $repoSummaries = [];
+        $repoLines = [];
+        if (is_dir($reposBase)) {
+            $inspector = app(RepoSchemaInspector::class);
+            $dirs = glob($reposBase . '/*', GLOB_ONLYDIR) ?: [];
+            sort($dirs);
+            foreach ($dirs as $dir) {
+                $name = basename($dir);
+                $ownerFile = $dir . '/.pgm_owner';
+                $owner = is_file($ownerFile) ? trim((string)@file_get_contents($ownerFile)) : 'nnaufalasyam7@gmail.com';
+                if (!$isAdmin && $owner !== $user->email) {
+                    continue;
+                }
+                $linked = $projects->firstWhere('repository', $name);
+                $disc = $inspector->discover($name);
+                $tablesStr = !empty($disc['tables']) ? implode(', ', array_slice($disc['tables'], 0, 12)) : 'none';
+                $repoLines[] = "- [Repo] {$name}" . ($linked ? " -> linked_db={$linked->db_name}" : " -> (belum linked ke DB)") . " | detected_tables: {$tablesStr}";
+                $repoSummaries[] = [
+                    'name' => $name,
+                    'linked_db' => $linked->db_name ?? null,
+                    'linked_project_id' => $linked->id ?? null,
+                    'detected_tables' => $disc['tables'] ?? [],
+                ];
+            }
+        }
+
+        // PostgreSQL server databases (Super Admin only)
+        $pgDatabases = [];
+        if ($isSuper) {
+            try {
+                $adminPdo = app(ProvisioningService::class)->admin();
+                $pgDatabases = $adminPdo->query("
+                    SELECT datname AS name, pg_size_pretty(pg_database_size(datname)) AS size
+                    FROM pg_database
+                    WHERE NOT datistemplate
+                    ORDER BY datname
+                ")->fetchAll(PDO::FETCH_ASSOC);
+            } catch (\Throwable) {
+            }
+        }
+
+        $lines = ["INVENTARIS GLOBAL POSTGRES MANAGER:"];
+        $lines[] = "Proyek Database (" . count($projLines) . "):";
+        $lines[] = !empty($projLines) ? implode("\n", $projLines) : "- (Belum ada proyek database)";
+        $lines[] = "Repositories (" . count($repoLines) . "):";
+        $lines[] = !empty($repoLines) ? implode("\n", $repoLines) : "- (Belum ada repository)";
+        if (!empty($pgDatabases)) {
+            $dbList = array_map(fn($d) => "{$d['name']} ({$d['size']})", $pgDatabases);
+            $lines[] = "Semua Database PostgreSQL di Server: " . implode(', ', $dbList);
+        }
+
+        return [
+            'projects' => $projectSummaries,
+            'repositories' => $repoSummaries,
+            'pg_databases' => $pgDatabases,
+            'summary_text' => implode("\n", $lines),
+        ];
+    }
+
+    /**
+     * Combine project DB schema, repository context, or global DB inventory for chat prompt.
+     */
+    public function buildCombinedContext(?int $projectId, ?string $repo, string $contextMode, User $user): string
+    {
+        if ($contextMode === 'none') {
+            return '';
+        }
+
+        if ($contextMode === 'global' || (!$projectId && !$repo && $contextMode === 'auto')) {
+            return "KONTEKS DATABASE & REPOSITORY KESELURUHAN:\n" . $this->getGlobalSystemContext($user)['summary_text'];
+        }
+
+        $blocks = [];
+        $resolvedRepo = $repo ? trim($repo) : null;
+        $resolvedProjectId = $projectId;
+
+        if ($resolvedProjectId) {
+            $schemaCtx = $this->getProjectSchemaContext($resolvedProjectId, $user);
+            $blocks[] = "KONTEKS DATABASE PROYEK TERHUBUNG:\n" . $schemaCtx['schema_text'];
+            if (!$resolvedRepo && !empty($schemaCtx['project']['repository'])) {
+                $resolvedRepo = $schemaCtx['project']['repository'];
+            }
+        }
+
+        if ($resolvedRepo) {
+            $repoCtx = $this->getRepositoryContext($resolvedRepo, $user);
+            $blocks[] = "KONTEKS REPOSITORY TERHUBUNG:\n" . $repoCtx['repo_text'];
+            if (!$resolvedProjectId && !empty($repoCtx['linked_project'])) {
+                $lp = $repoCtx['linked_project'];
+                if ($user->isSuperAdmin() || $lp->created_by == $user->id) {
+                    $schemaCtx = $this->getProjectSchemaContext((int)$lp->id, $user);
+                    $blocks[] = "KONTEKS DATABASE PROYEK DARI REPO:\n" . $schemaCtx['schema_text'];
+                }
+            }
+        }
+
+        return implode("\n\n", $blocks);
     }
 
     /**

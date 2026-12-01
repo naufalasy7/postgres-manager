@@ -104,6 +104,12 @@ Route::prefix('api')->group(function () {
         Route::get('llm/models/pull/{pullId}', [LlmController::class, 'pullStatus']);
         Route::post('llm/models/show', [LlmController::class, 'showModel']);
         Route::delete('llm/models', [LlmController::class, 'deleteModel']);
+        Route::get('llm/workspaces', [LlmController::class, 'workspaces']);
+        Route::post('llm/workspaces', [LlmController::class, 'createWorkspace']);
+        Route::patch('llm/workspaces/{id}', [LlmController::class, 'updateWorkspace']);
+        Route::delete('llm/workspaces/{id}', [LlmController::class, 'deleteWorkspace']);
+        Route::get('llm/global-context', [LlmController::class, 'globalContext']);
+        Route::get('llm/repositories/{repo}/context', [LlmController::class, 'repositoryContext']);
         Route::get('llm/conversations', [LlmController::class, 'conversations']);
         Route::post('llm/conversations', [LlmController::class, 'createConversation']);
         Route::get('llm/conversations/{id}', [LlmController::class, 'showConversation']);

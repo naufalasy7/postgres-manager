@@ -10,14 +10,19 @@ Fitur **Ollama & AI Chat** memungkinkan Anda menjalankan asisten AI lokal langsu
    - Respons token-by-token secara real-time melalui endpoint `POST /api/llm/chat` (Server-Sent Events + header `X-Accel-Buffering: no` agar lancar melewati Nginx maupun Cloudflare Tunnel).
    - Riwayat percakapan disimpan di PostgreSQL (`llm_conversations` dan `llm_messages`) per pengguna.
    - Menampilkan metrik inferensi (jumlah token, kecepatan `tok/s`, durasi total).
-2. **Konteks Skema Database Proyek (SQL Assistant)**
-   - Pilih proyek PostgreSQL di toolbar chat (**Konteks DB**).
-   - Backend membaca daftar tabel, kolom, tipe data, constraint `NOT NULL`, dan estimasi baris pada skema `public`, lalu menyisipkannya secara ringkas ke system prompt agar model kecil (seperti `qwen2.5:1.5b`) tetap akurat.
-   - Klik tombol **Skema** untuk meninjau teks skema yang dikirim ke LLM.
-3. **Eksekusi Query SQL Read-Only Aman**
+2. **Terhubung ke Seluruh Database & Repository (Global / Linked)**
+   - **Mode Global (`global`)**: Ollama otomatis membaca inventaris seluruh database proyek, daftar tabel & kolomnya, database PostgreSQL server (untuk Super Admin), dan seluruh repository beserta skema SQL/inline yang terdeteksi (`RepoSchemaInspector`).
+   - **Mode Linked (`linked`)**: hubungkan chat atau Project langsung ke **Project Database** tertentu dan/atau **Repository** yang ada. Jika keduanya belum terhubung di server, tersedia tombol cepat **Link Repo ↔ DB** untuk menyambungkan keduanya sekaligus menyinkronkan `.env`.
+   - Klik **Lihat Konteks** di toolbar untuk meninjau konteks DB & repository yang dikirim ke LLM.
+3. **Project Workspace ala ChatGPT (`+ New Project` & `Delete Project`)**
+   - Bagian **Projects** di sidebar memiliki tombol **New Project** dengan dua opsi:
+     1. **Link Project / Repo yang Ada**: buat workspace AI terhubung ke Global, Project DB, dan/atau Repository beserta *Custom Instructions* khusus.
+     2. **+ Buat Project DB PostgreSQL Baru**: buat database PostgreSQL + role baru langsung dari tab AI Chat dan otomatis pasangkan ke workspace Ollama.
+   - Menu **`...`** pada setiap Project menyediakan opsi **Chat Baru di Project**, **Edit / Link DB & Repo**, dan **Delete Project** (dengan opsi centang untuk ikut menghapus Project Database PostgreSQL secara permanen beserta konfirmasi slug).
+4. **Eksekusi Query SQL Read-Only Aman**
    - Setiap blok kode ```` ```sql ```` pada balasan AI memiliki tombol **Jalankan (Read-Only)**.
    - Backend memvalidasi ketat bahwa query hanya berupa `SELECT`, `WITH`, atau `EXPLAIN` (menolak `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `GRANT`, multi-statement `;`), mengeksekusinya di dalam transaksi `BEGIN READ ONLY` dengan `statement_timeout = 5000ms`, dan membatasi output maksimal 100 baris.
-4. **Manajemen Server & Model Ollama**
+5. **Manajemen Server & Model Ollama**
    - Deteksi status server Ollama (`/api/version`, `/api/tags`, `/api/ps`) serta fallback pembacaan manifest lokal (`/usr/share/ollama/.ollama/models/manifests` & `~/.ollama/models/manifests`) meskipun daemon sedang berhenti.
    - Tombol **Nyalakan Ollama** (untuk Admin/Super Admin bila Ollama berjalan lokal).
    - **Unduh Model Baru (`ollama pull`)** di latar belakang dengan progress bar real-time, melihat detail model (`/api/show`), dan menghapus model.
@@ -80,6 +85,12 @@ Semua endpoint di bawah prefix `/api/llm` dilindungi middleware autentikasi (`au
 | `GET` | `/api/llm/models/pull/{pullId}` | Cek progres unduhan model |
 | `POST` | `/api/llm/models/show` | Ambil metadata/detail model |
 | `DELETE` | `/api/llm/models` | Hapus model dari Ollama (Admin/Super Admin) |
+| `GET` | `/api/llm/workspaces` | Daftar Project Workspace AI beserta link DB & Repo |
+| `POST` | `/api/llm/workspaces` | Buat Project Workspace baru |
+| `PATCH` | `/api/llm/workspaces/{id}` | Edit workspace atau ubah link Project DB / Repository |
+| `DELETE` | `/api/llm/workspaces/{id}` | Hapus workspace (+ opsional `?delete_db_project=1` untuk hapus DB proyek) |
+| `GET` | `/api/llm/global-context` | Ambil ringkasan global seluruh proyek DB, repo, dan database PG |
+| `GET` | `/api/llm/repositories/{repo}/context` | Ambil struktur file & skema terdeteksi dari sebuah repository |
 | `GET` | `/api/llm/conversations` | Daftar percakapan milik user login |
 | `POST` | `/api/llm/conversations` | Buat percakapan baru |
 | `GET` | `/api/llm/conversations/{id}` | Muat detail percakapan beserta pesan |

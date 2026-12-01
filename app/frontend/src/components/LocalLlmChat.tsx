@@ -24,7 +24,14 @@ import {
   Eye,
   Info,
   Table2,
-  User as UserIcon
+  User as UserIcon,
+  FolderKanban,
+  FolderPlus,
+  GitBranch,
+  Globe,
+  Link2,
+  MoreHorizontal,
+  Pencil
 } from 'lucide-react'
 
 interface Props {
@@ -67,12 +74,33 @@ interface OllamaStatus {
   error?: string | null
 }
 
+interface WorkspaceItem {
+  id: number
+  name: string
+  description?: string | null
+  context_mode: 'global' | 'linked' | 'none'
+  project_id?: number | null
+  project_name?: string | null
+  project_slug?: string | null
+  project_repository?: string | null
+  project_db_name?: string | null
+  repository?: string | null
+  model?: string | null
+  system_prompt?: string | null
+  conversations_count?: number
+  updated_at?: string
+}
+
 interface ConversationItem {
   id: number
+  workspace_id?: number | null
+  workspace_name?: string | null
   title: string
   model: string
   project_id?: number | null
   project_name?: string | null
+  repository?: string | null
+  context_mode?: 'global' | 'linked' | 'auto' | 'none'
   system_prompt?: string | null
   settings?: {
     temperature?: number
@@ -111,15 +139,15 @@ const RECOMMENDED_MODELS = [
   { name: 'deepseek-r1:1.5b', label: 'DeepSeek R1 1.5B (~1.1 GB)', desc: 'Model reasoning ringkas' },
   { name: 'gemma2:2b', label: 'Gemma 2 2B (~1.6 GB)', desc: 'Kualitas teks baik untuk 2B parameter' },
   { name: 'qwen2.5-coder:1.5b', label: 'Qwen 2.5 Coder 1.5B (~986 MB)', desc: 'Khusus coding, SQL, & skrip' },
-  { name: 'phi3:mini', label: 'Phi-3 Mini 3.8B (~2.2 GB)', desc: 'Penalaran lebih dalam (butuh RAM >= 4 GB)' },
+  { name: 'phi3:mini', label: 'Phi-3 Mini 3.8B (~2.2 GB)', desc: 'Penalaran lebih dalam (butuh RAM >= 4 GB)' }
 ]
 
 const SYSTEM_PRESETS = [
   {
     id: 'pg_assistant',
-    label: 'Asisten PostgreSQL & SQL',
+    label: 'Asisten PostgreSQL & Repo',
     prompt:
-      'Kamu adalah Asisten AI Lokal (Ollama) di dashboard Postgres Manager. Jawab ringkas, jelas, dan berbahasa Indonesia. Jika membuat query PostgreSQL, gunakan sintaks yang valid, bungkus dalam blok ```sql ... ```, dan prioritaskan query SELECT yang aman.'
+      'Kamu adalah Asisten AI Lokal (Ollama) di dashboard Postgres Manager. Kamu terhubung dengan database PostgreSQL dan repository proyek. Jawab ringkas, jelas, dan berbahasa Indonesia. Jika membuat query PostgreSQL, bungkus dalam blok ```sql ... ``` dan gunakan nama tabel/kolom yang sesuai konteks.'
   },
   {
     id: 'devops_pi',
@@ -140,6 +168,21 @@ const formatBytes = (bytes?: number | null) => {
   if (bytes < 1073741824) return (bytes / 1048576).toFixed(0) + ' MB'
   return (bytes / 1073741824).toFixed(2) + ' GB'
 }
+
+const toSlug = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+
+const toPgIdent = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/^[^a-z]/, 'p_$&')
+    .slice(0, 36)
 
 function parseMessageBlocks(content: string): Array<{ type: 'text' | 'code'; lang?: string; value: string }> {
   const blocks: Array<{ type: 'text' | 'code'; lang?: string; value: string }> = []
@@ -170,12 +213,20 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
   const [startingDaemon, setStartingDaemon] = useState(false)
 
   const [projects, setProjects] = useState<any[]>([])
+  const [repositories, setRepositories] = useState<any[]>([])
+  const [templates, setTemplates] = useState<any[]>([])
+  const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([])
   const [conversations, setConversations] = useState<ConversationItem[]>([])
+
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<number | null>(null)
   const [activeConvId, setActiveConvId] = useState<number | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
 
+  // Chat context controls
   const [selectedModel, setSelectedModel] = useState('qwen2.5:1.5b')
+  const [contextMode, setContextMode] = useState<'global' | 'linked' | 'none'>('global')
   const [selectedProjectId, setSelectedProjectId] = useState<string>('')
+  const [selectedRepo, setSelectedRepo] = useState<string>('')
   const [includeSchema, setIncludeSchema] = useState(true)
   const [temperature, setTemperature] = useState(0.4)
   const [numCtx, setNumCtx] = useState(4096)
@@ -184,15 +235,53 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const chatBottomRef = useRef<HTMLDivElement | null>(null)
 
-  // Modals / Drawers
+  // Menus & Modals
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null)
   const [showModelsModal, setShowModelsModal] = useState(false)
   const [showSettingsModal, setShowSettingsModal] = useState(false)
-  const [showSchemaModal, setShowSchemaModal] = useState(false)
-  const [schemaPreview, setSchemaPreview] = useState<{ project: any; tables: any[]; schema_text: string } | null>(null)
-  const [schemaLoading, setSchemaLoading] = useState(false)
+  const [showContextModal, setShowContextModal] = useState(false)
+  const [contextPreviewText, setContextPreviewText] = useState<string>('')
+  const [contextLoading, setContextLoading] = useState(false)
+
+  // New / Edit Project Modal (ChatGPT Project + Postgres Project Creator)
+  const [showProjectModal, setShowProjectModal] = useState(false)
+  const [projectModalTab, setProjectModalTab] = useState<'workspace' | 'new_db'>('workspace')
+  const [editingWorkspace, setEditingWorkspace] = useState<WorkspaceItem | null>(null)
+  const [wsForm, setWsForm] = useState({
+    name: '',
+    description: '',
+    context_mode: 'global' as 'global' | 'linked' | 'none',
+    project_id: '',
+    repository: '',
+    model: '',
+    system_prompt: ''
+  })
+  const [newDbForm, setNewDbForm] = useState({
+    name: '',
+    slug: '',
+    db_name: '',
+    db_user: '',
+    template_id: '',
+    repository: '',
+    backup_policy: 'none',
+    description: ''
+  })
+  const [projectModalBusy, setProjectModalBusy] = useState(false)
+  const [linkingBusy, setLinkingBusy] = useState(false)
+
+  // Delete Project Modal (ChatGPT-style + optional DB project delete)
+  const [deleteTargetWs, setDeleteTargetWs] = useState<WorkspaceItem | null>(null)
+  const [alsoDeleteDbProject, setAlsoDeleteDbProject] = useState(false)
+  const [deleteConfirmText, setDeleteConfirmText] = useState('')
+  const [deletingProject, setDeletingProject] = useState(false)
+
+  // Rename Chat Modal
+  const [renameTargetConv, setRenameTargetConv] = useState<ConversationItem | null>(null)
+  const [renameTitle, setRenameTitle] = useState('')
 
   // Settings form
   const [settingsUrl, setSettingsUrl] = useState('http://127.0.0.1:11434')
@@ -201,14 +290,25 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
 
   // Pull Model state
   const [pullModelName, setPullModelName] = useState('')
-  const [pullJob, setPullJob] = useState<{ id: string; model: string; status: string; percent: number; message: string; completed: boolean; error?: string | null } | null>(null)
+  const [pullJob, setPullJob] = useState<{
+    id: string
+    model: string
+    status: string
+    percent: number
+    message: string
+    completed: boolean
+    error?: string | null
+  } | null>(null)
   const [modelDetails, setModelDetails] = useState<{ name: string; data: any } | null>(null)
 
-  // SQL Execution per block key
+  // SQL Execution per block key (with per-block target DB override in global mode)
   const [sqlResults, setSqlResults] = useState<Record<string, { loading?: boolean; error?: string; data?: SqlResult }>>({})
+  const [sqlBlockProject, setSqlBlockProject] = useState<Record<string, string>>({})
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
+  const isOperator = currentUser?.role === 'user'
   const canManageOllama = !currentUser || currentUser.is_super_admin || currentUser.role === 'admin'
+  const canManageProjects = !currentUser || !isOperator
 
   const loadStatus = async () => {
     setStatusLoading(true)
@@ -229,33 +329,40 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
     }
   }
 
-  const loadConversations = async () => {
-    try {
-      const rows = await api<ConversationItem[]>('/llm/conversations')
-      setConversations(rows)
-    } catch {
-      // ignore
-    }
-  }
-
-  const loadProjects = async () => {
-    try {
-      const rows = await api<any[]>('/projects')
-      setProjects(Array.isArray(rows) ? rows : [])
-    } catch {
-      // ignore
+  const loadAllMetadata = async () => {
+    const [wsRes, convRes, projRes, repoRes, tplRes] = await Promise.allSettled([
+      api<WorkspaceItem[]>('/llm/workspaces'),
+      api<ConversationItem[]>('/llm/conversations'),
+      api<any[]>('/projects'),
+      api<any[]>('/repositories'),
+      api<any[]>('/templates')
+    ])
+    if (wsRes.status === 'fulfilled') setWorkspaces(Array.isArray(wsRes.value) ? wsRes.value : [])
+    if (convRes.status === 'fulfilled') setConversations(Array.isArray(convRes.value) ? convRes.value : [])
+    if (projRes.status === 'fulfilled') setProjects(Array.isArray(projRes.value) ? projRes.value : [])
+    if (repoRes.status === 'fulfilled') setRepositories(Array.isArray(repoRes.value) ? repoRes.value : [])
+    if (tplRes.status === 'fulfilled' && Array.isArray(tplRes.value)) {
+      setTemplates(tplRes.value)
+      if (tplRes.value.length > 0) {
+        setNewDbForm(prev => (prev.template_id ? prev : { ...prev, template_id: String(tplRes.value[0].id) }))
+      }
     }
   }
 
   useEffect(() => {
     loadStatus()
-    loadConversations()
-    loadProjects()
+    loadAllMetadata()
   }, [])
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, streaming])
+
+  useEffect(() => {
+    const closeMenu = () => setOpenMenuKey(null)
+    window.addEventListener('click', closeMenu)
+    return () => window.removeEventListener('click', closeMenu)
+  }, [])
 
   // Poll pull job progress
   useEffect(() => {
@@ -275,14 +382,66 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
     return () => clearInterval(timer)
   }, [pullJob?.id, pullJob?.completed])
 
+  const selectedProject = useMemo(
+    () => projects.find(p => String(p.id) === selectedProjectId) || null,
+    [projects, selectedProjectId]
+  )
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find(w => w.id === activeWorkspaceId) || null,
+    [workspaces, activeWorkspaceId]
+  )
+
+  const filteredConversations = useMemo(() => {
+    if (!activeWorkspaceId) return conversations
+    return conversations.filter(c => c.workspace_id === activeWorkspaceId)
+  }, [conversations, activeWorkspaceId])
+
+  const applyWorkspaceContext = (ws: WorkspaceItem | null) => {
+    if (!ws) {
+      setActiveWorkspaceId(null)
+      setContextMode('global')
+      setSelectedProjectId('')
+      setSelectedRepo('')
+      return
+    }
+    setActiveWorkspaceId(ws.id)
+    setContextMode(ws.context_mode || (ws.project_id || ws.repository ? 'linked' : 'global'))
+    setSelectedProjectId(ws.project_id ? String(ws.project_id) : '')
+    setSelectedRepo(ws.repository || ws.project_repository || '')
+    if (ws.model) setSelectedModel(ws.model)
+    if (ws.system_prompt) setSystemPrompt(ws.system_prompt)
+    else setSystemPrompt(SYSTEM_PRESETS[0].prompt)
+  }
+
+  const handleSelectWorkspace = (ws: WorkspaceItem | null) => {
+    if (streaming) return
+    applyWorkspaceContext(ws)
+    setActiveConvId(null)
+    setMessages([])
+    setSqlResults({})
+    setErrorMsg(null)
+  }
+
   const openConversation = async (id: number) => {
+    if (streaming) return
     setErrorMsg(null)
     try {
       const res = await api<{ conversation: ConversationItem; messages: ChatMessage[] }>(`/llm/conversations/${id}`)
       setActiveConvId(id)
       setMessages(res.messages || [])
+      if (res.conversation.workspace_id) setActiveWorkspaceId(res.conversation.workspace_id)
       if (res.conversation.model) setSelectedModel(res.conversation.model)
+
+      const cMode = res.conversation.context_mode
+      if (cMode === 'global' || cMode === 'linked' || cMode === 'none') {
+        setContextMode(cMode)
+      } else {
+        setContextMode(res.conversation.project_id || res.conversation.repository ? 'linked' : 'global')
+      }
+
       setSelectedProjectId(res.conversation.project_id ? String(res.conversation.project_id) : '')
+      setSelectedRepo(res.conversation.repository || '')
       if (res.conversation.system_prompt) setSystemPrompt(res.conversation.system_prompt)
       if (res.conversation.settings?.temperature !== undefined) setTemperature(res.conversation.settings.temperature)
       if (res.conversation.settings?.num_ctx !== undefined) setNumCtx(res.conversation.settings.num_ctx)
@@ -292,16 +451,18 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
     }
   }
 
-  const handleNewChat = () => {
+  const handleNewChat = (forWorkspace?: WorkspaceItem | null) => {
     if (streaming) return
+    if (forWorkspace !== undefined) {
+      applyWorkspaceContext(forWorkspace)
+    }
     setActiveConvId(null)
     setMessages([])
     setSqlResults({})
     setErrorMsg(null)
   }
 
-  const handleDeleteConversation = async (id: number, e: React.MouseEvent) => {
-    e.stopPropagation()
+  const handleDeleteConversation = async (id: number) => {
     try {
       await api(`/llm/conversations/${id}`, 'DELETE')
       setConversations(prev => prev.filter(c => c.id !== id))
@@ -311,6 +472,190 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menghapus percakapan.')
+    }
+  }
+
+  const handleRenameConversation = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!renameTargetConv || !renameTitle.trim()) return
+    try {
+      const updated = await api<ConversationItem>(`/llm/conversations/${renameTargetConv.id}`, 'PATCH', {
+        title: renameTitle.trim()
+      })
+      setConversations(prev => prev.map(c => (c.id === updated.id ? { ...c, title: updated.title } : c)))
+      setRenameTargetConv(null)
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal mengganti nama chat.')
+    }
+  }
+
+  // Open + New Project / Edit Project modal
+  const openNewProjectModal = () => {
+    setEditingWorkspace(null)
+    setProjectModalTab('workspace')
+    setWsForm({
+      name: '',
+      description: '',
+      context_mode: 'global',
+      project_id: '',
+      repository: '',
+      model: selectedModel || status?.default_model || 'qwen2.5:1.5b',
+      system_prompt: ''
+    })
+    setNewDbForm({
+      name: '',
+      slug: '',
+      db_name: '',
+      db_user: '',
+      template_id: templates[0]?.id ? String(templates[0].id) : '',
+      repository: '',
+      backup_policy: 'none',
+      description: ''
+    })
+    setShowProjectModal(true)
+  }
+
+  const openEditWorkspaceModal = (ws: WorkspaceItem) => {
+    setEditingWorkspace(ws)
+    setProjectModalTab('workspace')
+    setWsForm({
+      name: ws.name,
+      description: ws.description || '',
+      context_mode: ws.context_mode || 'linked',
+      project_id: ws.project_id ? String(ws.project_id) : '',
+      repository: ws.repository || '',
+      model: ws.model || selectedModel || 'qwen2.5:1.5b',
+      system_prompt: ws.system_prompt || ''
+    })
+    setShowProjectModal(true)
+  }
+
+  const handleSaveWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!wsForm.name.trim()) return
+    setProjectModalBusy(true)
+    setErrorMsg(null)
+    try {
+      const payload: any = {
+        name: wsForm.name.trim(),
+        description: wsForm.description.trim() || null,
+        context_mode: wsForm.context_mode,
+        project_id: wsForm.project_id ? Number(wsForm.project_id) : null,
+        repository: wsForm.repository || null,
+        model: wsForm.model || null,
+        system_prompt: wsForm.system_prompt.trim() || null
+      }
+      if (editingWorkspace) {
+        if (!wsForm.project_id) payload.clear_project = true
+        if (!wsForm.repository) payload.clear_repository = true
+        const updated = await api<WorkspaceItem>(`/llm/workspaces/${editingWorkspace.id}`, 'PATCH', payload)
+        await loadAllMetadata()
+        if (activeWorkspaceId === updated.id) applyWorkspaceContext(updated)
+        setSuccessMsg(`Project "${updated.name}" berhasil diperbarui.`)
+      } else {
+        const created = await api<WorkspaceItem>('/llm/workspaces', 'POST', payload)
+        await loadAllMetadata()
+        handleSelectWorkspace(created)
+        setSuccessMsg(`Project "${created.name}" siap digunakan.`)
+      }
+      setShowProjectModal(false)
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal menyimpan project workspace.')
+    } finally {
+      setProjectModalBusy(false)
+    }
+  }
+
+  const handleCreateRealDbProject = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!newDbForm.name.trim() || !newDbForm.slug.trim() || !newDbForm.db_name.trim() || !newDbForm.db_user.trim()) return
+    setProjectModalBusy(true)
+    setErrorMsg(null)
+    try {
+      const createdProj = await api<any>('/projects', 'POST', {
+        name: newDbForm.name.trim(),
+        slug: newDbForm.slug.trim(),
+        db_name: newDbForm.db_name.trim(),
+        db_user: newDbForm.db_user.trim(),
+        encoding: 'UTF8',
+        locale: 'en_US.UTF-8',
+        template_id: Number(newDbForm.template_id || templates[0]?.id || 1),
+        backup_policy: newDbForm.backup_policy,
+        repository: newDbForm.repository || null,
+        description: newDbForm.description.trim() || null,
+        auto_schema: Boolean(newDbForm.repository)
+      })
+
+      const projId = createdProj.project?.id || createdProj.id
+      const createdWs = await api<WorkspaceItem>('/llm/workspaces', 'POST', {
+        name: newDbForm.name.trim(),
+        description: newDbForm.description.trim() || `DB: ${newDbForm.db_name}`,
+        context_mode: 'linked',
+        project_id: projId,
+        repository: newDbForm.repository || null,
+        model: selectedModel || status?.default_model || 'qwen2.5:1.5b'
+      })
+
+      await loadAllMetadata()
+      handleSelectWorkspace(createdWs)
+      setShowProjectModal(false)
+      setSuccessMsg(
+        `Project database "${newDbForm.name}" (${newDbForm.db_name}) berhasil dibuat & terhubung ke Ollama!` +
+          (createdProj.password ? ` Password DB: ${createdProj.password}` : '')
+      )
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal membuat project database baru.')
+    } finally {
+      setProjectModalBusy(false)
+    }
+  }
+
+  const handleConfirmDeleteWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!deleteTargetWs) return
+    setDeletingProject(true)
+    setErrorMsg(null)
+    try {
+      const q = alsoDeleteDbProject ? '?delete_db_project=1' : ''
+      const res = await api<{ message?: string }>(`/llm/workspaces/${deleteTargetWs.id}${q}`, 'DELETE')
+      if (activeWorkspaceId === deleteTargetWs.id) {
+        setActiveWorkspaceId(null)
+        setActiveConvId(null)
+        setMessages([])
+      }
+      await loadAllMetadata()
+      setDeleteTargetWs(null)
+      setAlsoDeleteDbProject(false)
+      setDeleteConfirmText('')
+      if (res?.message) setSuccessMsg(res.message)
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal menghapus project.')
+    } finally {
+      setDeletingProject(false)
+    }
+  }
+
+  const handleLinkRepoToProject = async () => {
+    if (!selectedProjectId || !selectedRepo || !canManageProjects) return
+    setLinkingBusy(true)
+    setErrorMsg(null)
+    try {
+      const res = await api<{ message: string }>(`/projects/${selectedProjectId}/link-repo`, 'POST', {
+        repository: selectedRepo
+      })
+      if (activeWorkspaceId) {
+        await api(`/llm/workspaces/${activeWorkspaceId}`, 'PATCH', {
+          project_id: Number(selectedProjectId),
+          repository: selectedRepo,
+          context_mode: 'linked'
+        })
+      }
+      await loadAllMetadata()
+      setSuccessMsg(res.message || `Repository "${selectedRepo}" berhasil dihubungkan ke proyek database.`)
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Gagal menghubungkan repository ke proyek database.')
+    } finally {
+      setLinkingBusy(false)
     }
   }
 
@@ -379,33 +724,48 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
     }
   }
 
-  const handleInspectSchema = async () => {
-    if (!selectedProjectId) return
-    setShowSchemaModal(true)
-    setSchemaLoading(true)
+  const handleInspectContext = async () => {
+    setShowContextModal(true)
+    setContextLoading(true)
+    setContextPreviewText('')
     try {
-      const res = await api(`/llm/projects/${selectedProjectId}/schema`)
-      setSchemaPreview(res)
+      const chunks: string[] = []
+      if (contextMode === 'global' || (contextMode === 'linked' && !selectedProjectId && !selectedRepo)) {
+        const g = await api<{ summary_text: string }>('/llm/global-context')
+        chunks.push(g.summary_text)
+      } else if (contextMode === 'linked') {
+        if (selectedProjectId) {
+          const p = await api<{ schema_text: string }>(`/llm/projects/${selectedProjectId}/schema`)
+          chunks.push(p.schema_text)
+        }
+        if (selectedRepo) {
+          const r = await api<{ repo_text: string }>(`/llm/repositories/${encodeURIComponent(selectedRepo)}/context`)
+          chunks.push(r.repo_text)
+        }
+      } else {
+        chunks.push('(Mode Umum — tidak ada konteks database maupun repository yang dikirim ke LLM.)')
+      }
+      setContextPreviewText(chunks.join('\n\n---\n\n'))
     } catch (e: any) {
-      setErrorMsg(e.message || 'Gagal membaca skema database.')
-      setShowSchemaModal(false)
+      setContextPreviewText('Gagal memuat konteks: ' + (e.message || 'Error'))
     } finally {
-      setSchemaLoading(false)
+      setContextLoading(false)
     }
   }
 
   const handleRunSql = async (blockKey: string, sql: string) => {
-    if (!selectedProjectId) {
+    const targetProjId = sqlBlockProject[blockKey] || selectedProjectId || (projects[0]?.id ? String(projects[0].id) : '')
+    if (!targetProjId) {
       setSqlResults(prev => ({
         ...prev,
-        [blockKey]: { error: 'Pilih proyek database di toolbar atas terlebih dahulu untuk menjalankan query.' }
+        [blockKey]: { error: 'Tidak ada proyek database yang dipilih untuk menjalankan query.' }
       }))
       return
     }
     setSqlResults(prev => ({ ...prev, [blockKey]: { loading: true } }))
     try {
       const data = await api<SqlResult>('/llm/execute-sql', 'POST', {
-        project_id: Number(selectedProjectId),
+        project_id: Number(targetProjId),
         sql
       })
       setSqlResults(prev => ({ ...prev, [blockKey]: { data } }))
@@ -442,6 +802,9 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
 
     try {
       const targetUrl = (apiBase ? apiBase.replace(/\/$/, '') : '') + '/api/llm/chat'
+      const effectiveMode =
+        contextMode === 'linked' && !selectedProjectId && !selectedRepo ? 'global' : contextMode
+
       const res = await fetch(targetUrl, {
         method: 'POST',
         credentials: 'include',
@@ -453,9 +816,12 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         },
         body: JSON.stringify({
           conversation_id: activeConvId,
+          workspace_id: activeWorkspaceId,
           message: promptText,
           model: selectedModel,
-          project_id: selectedProjectId ? Number(selectedProjectId) : null,
+          project_id: effectiveMode === 'linked' && selectedProjectId ? Number(selectedProjectId) : null,
+          repository: effectiveMode === 'linked' && selectedRepo ? selectedRepo : null,
+          context_mode: effectiveMode,
           system_prompt: systemPrompt,
           temperature,
           num_ctx: numCtx,
@@ -485,9 +851,7 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         buffer = parts.pop() || ''
 
         for (const chunk of parts) {
-          const line = chunk
-            .split('\n')
-            .find(l => l.startsWith('data:'))
+          const line = chunk.split('\n').find(l => l.startsWith('data:'))
           if (!line) continue
           const jsonStr = line.slice(5).trim()
           if (!jsonStr) continue
@@ -503,9 +867,7 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
             setActiveConvId(ev.conversation_id)
           } else if (ev.type === 'token' && ev.content) {
             setMessages(prev =>
-              prev.map(m =>
-                m.id === tempAssistantId ? { ...m, content: m.content + ev.content } : m
-              )
+              prev.map(m => (m.id === tempAssistantId ? { ...m, content: m.content + ev.content } : m))
             )
           } else if (ev.type === 'done') {
             setMessages(prev =>
@@ -521,7 +883,7 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         }
       }
 
-      await loadConversations()
+      await loadAllMetadata()
       if (resolvedConvId && !activeConvId) {
         setActiveConvId(resolvedConvId)
       }
@@ -548,13 +910,8 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
     abortRef.current?.abort()
   }
 
-  const selectedProject = useMemo(
-    () => projects.find(p => String(p.id) === selectedProjectId) || null,
-    [projects, selectedProjectId]
-  )
-
   const quickPrompts = useMemo(() => {
-    if (selectedProject) {
+    if (contextMode === 'linked' && selectedProject) {
       return [
         {
           title: 'Ringkasan Skema Tabel',
@@ -562,18 +919,50 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         },
         {
           title: 'Query Analitik Contoh',
-          prompt: `Buatkan 3 query PostgreSQL SELECT yang bermanfaat untuk menganalisis data pada tabel di database "${selectedProject.name}".`
+          prompt: `Buatkan 3 query PostgreSQL SELECT untuk menganalisis data di database "${selectedProject.name}".`
         },
         {
-          title: 'Cek Optimasi & Index',
-          prompt: `Berdasarkan skema database "${selectedProject.name}", kolom mana yang sebaiknya diberi INDEX untuk mempercepat query?`
+          title: 'Saran Index & Optimasi',
+          prompt: `Berdasarkan skema database "${selectedProject.name}", kolom apa saja yang sebaiknya diberi INDEX?`
+        }
+      ]
+    }
+    if (contextMode === 'linked' && selectedRepo) {
+      return [
+        {
+          title: 'Analisis Struktur Repo',
+          prompt: `Jelaskan arsitektur file dan skema database yang terdeteksi pada repository "${selectedRepo}".`
+        },
+        {
+          title: 'Rekomendasi Skema PostgreSQL',
+          prompt: `Buatkan query SQL atau evaluasi tabel PostgreSQL yang dibutuhkan oleh repository "${selectedRepo}".`
+        },
+        {
+          title: 'Panduan Koneksi DB',
+          prompt: `Bagaimana cara menghubungkan repository "${selectedRepo}" ke database PostgreSQL di Postgres Manager?`
+        }
+      ]
+    }
+    if (contextMode === 'global') {
+      return [
+        {
+          title: 'Ringkasan Seluruh DB & Repo',
+          prompt: 'Sebutkan seluruh proyek database dan repository yang ada saat ini beserta tabel-tabel utamanya.'
+        },
+        {
+          title: 'Cek Repo Belum Linked',
+          prompt: 'Repository mana saja yang belum terhubung ke database proyek, dan tabel apa yang terdeteksi di dalamnya?'
+        },
+        {
+          title: 'Rekomendasi Arsitektur DB',
+          prompt: 'Evaluasi daftar database proyek saat ini dan berikan saran optimasi atau keamanan PostgreSQL.'
         }
       ]
     }
     return [
       {
         title: 'Optimasi PostgreSQL di Pi',
-        prompt: 'Berikan rekomendasi konfigurasi postgresql.conf untuk Raspberry Pi 4 RAM 4GB agar stabil dan responsif.'
+        prompt: 'Berikan rekomendasi konfigurasi postgresql.conf untuk Raspberry Pi 4 agar stabil dan responsif.'
       },
       {
         title: 'Contoh Skema IoT JSONB',
@@ -581,12 +970,18 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
       },
       {
         title: 'Query CTE & Window Function',
-        prompt: 'Jelaskan contoh penggunaan CTE (WITH) dan Window Function (ROW_NUMBER / AVG OVER) di PostgreSQL.'
+        prompt: 'Jelaskan contoh penggunaan CTE (WITH) dan Window Function di PostgreSQL.'
       }
     ]
-  }, [selectedProject])
+  }, [contextMode, selectedProject, selectedRepo])
 
   const availableModels = status?.models || []
+  const needsRepoLinkAction =
+    canManageProjects &&
+    contextMode === 'linked' &&
+    Boolean(selectedProjectId) &&
+    Boolean(selectedRepo) &&
+    selectedProject?.repository !== selectedRepo
 
   return (
     <div className="flex flex-col h-[calc(100vh-3rem)] gap-4">
@@ -614,7 +1009,7 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
               )}
             </div>
             <p className="text-xs text-slate-400">
-              Asisten AI Lokal & SQL Read-Only • Endpoint:{' '}
+              Terhubung ke Database & Repository • Endpoint:{' '}
               <span className="font-mono text-slate-300">{status?.base_url || 'http://127.0.0.1:11434'}</span>
               {status?.running_models && status.running_models.length > 0 && (
                 <span className="ml-2 text-cyan-400">
@@ -637,8 +1032,11 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
             </button>
           )}
           <button
-            onClick={loadStatus}
-            title="Segarkan status & daftar model Ollama"
+            onClick={() => {
+              loadStatus()
+              loadAllMetadata()
+            }}
+            title="Segarkan status Ollama, proyek DB, & repository"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3 py-1.5 text-xs text-slate-200"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${statusLoading ? 'animate-spin' : ''}`} />
@@ -661,78 +1059,256 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         </div>
       </div>
 
-      {/* Main Layout: Sidebar Conversations + Chat Panel */}
+      {/* Main Layout: ChatGPT-style Sidebar (Projects + Chats) + Chat Area */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left Sidebar: Conversations */}
+        {/* Left Sidebar */}
         <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900 flex flex-col min-h-0">
+          {/* Projects Section (ChatGPT-style) */}
+          <div className="p-3 border-b border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                <FolderKanban className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Projects</span>
+              </span>
+              <button
+                onClick={openNewProjectModal}
+                disabled={streaming}
+                className="inline-flex items-center gap-1 rounded-md bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 px-2 py-1 text-[11px] font-medium text-cyan-300 disabled:opacity-50"
+              >
+                <FolderPlus className="w-3 h-3" />
+                <span>New Project</span>
+              </button>
+            </div>
+
+            <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+              <button
+                type="button"
+                onClick={() => handleSelectWorkspace(null)}
+                className={`w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
+                  activeWorkspaceId === null
+                    ? 'bg-slate-800 text-emerald-400 border border-emerald-500/30'
+                    : 'text-slate-300 hover:bg-slate-800/50 border border-transparent'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  <Globe className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Semua Chat / Global</span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">{conversations.length}</span>
+              </button>
+
+              {workspaces.map(ws => {
+                const menuKey = `ws-${ws.id}`
+                const isMenuOpen = openMenuKey === menuKey
+                return (
+                  <div
+                    key={ws.id}
+                    onClick={() => handleSelectWorkspace(ws)}
+                    className={`relative group flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 cursor-pointer border transition ${
+                      activeWorkspaceId === ws.id
+                        ? 'bg-slate-800 border-cyan-500/40 text-white'
+                        : 'border-transparent hover:bg-slate-800/50 text-slate-300'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <FolderKanban className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                        <span className="text-xs font-medium truncate">{ws.name}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 mt-0.5 text-[10px] text-slate-400 font-mono">
+                        {ws.context_mode === 'global' && (
+                          <span className="text-emerald-400">Global DB</span>
+                        )}
+                        {ws.project_db_name && (
+                          <span className="px-1 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50 truncate max-w-[110px]">
+                            {ws.project_db_name}
+                          </span>
+                        )}
+                        {(ws.repository || ws.project_repository) && (
+                          <span className="px-1 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 truncate max-w-[100px]">
+                            {ws.repository || ws.project_repository}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation()
+                        setOpenMenuKey(isMenuOpen ? null : menuKey)
+                      }}
+                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700/60"
+                      title="Opsi Project"
+                    >
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                    </button>
+
+                    {isMenuOpen && (
+                      <div
+                        onClick={e => e.stopPropagation()}
+                        className="absolute right-1 top-8 z-30 w-44 rounded-lg border border-slate-700 bg-slate-950 shadow-xl py-1 text-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuKey(null)
+                            handleNewChat(ws)
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Chat Baru di Project</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuKey(null)
+                            openEditWorkspaceModal(ws)
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2"
+                        >
+                          <Pencil className="w-3.5 h-3.5 text-cyan-400" />
+                          <span>Edit / Link DB & Repo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuKey(null)
+                            setAlsoDeleteDbProject(false)
+                            setDeleteConfirmText('')
+                            setDeleteTargetWs(ws)
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-red-400 hover:bg-red-950/50 flex items-center gap-2"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete Project</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Chats Section */}
           <div className="p-3 border-b border-slate-800 flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">Riwayat Chat</span>
+            <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider truncate">
+              {activeWorkspace ? `Chats: ${activeWorkspace.name}` : 'Riwayat Chat'}
+            </span>
             <button
-              onClick={handleNewChat}
+              onClick={() => handleNewChat()}
               disabled={streaming}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Chat Baru</span>
             </button>
           </div>
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {conversations.length === 0 ? (
-              <div className="text-center py-8 px-3 text-xs text-slate-500">
-                Belum ada riwayat percakapan. Mulai chat di sebelah kanan!
+            {filteredConversations.length === 0 ? (
+              <div className="text-center py-6 px-3 text-xs text-slate-500">
+                Belum ada percakapan{activeWorkspace ? ` di project "${activeWorkspace.name}"` : ''}.
               </div>
             ) : (
-              conversations.map(c => (
-                <div
-                  key={c.id}
-                  onClick={() => openConversation(c.id)}
-                  className={`group flex items-start justify-between gap-2 rounded-lg p-2.5 cursor-pointer border transition ${
-                    activeConvId === c.id
-                      ? 'bg-slate-800 border-emerald-500/40 text-white'
-                      : 'border-transparent hover:bg-slate-800/50 text-slate-300'
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <MessageSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <p className="text-xs font-medium truncate">{c.title}</p>
-                    </div>
-                    <div className="flex items-center gap-1.5 mt-1 text-[10px] text-slate-400 font-mono truncate">
-                      <span>{c.model}</span>
-                      {c.project_name && (
-                        <span className="px-1.5 py-0.2 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-800/50 truncate">
-                          {c.project_name}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    onClick={e => handleDeleteConversation(c.id, e)}
-                    title="Hapus percakapan"
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-950/40 transition"
+              filteredConversations.map(c => {
+                const cMenuKey = `conv-${c.id}`
+                const isCMenuOpen = openMenuKey === cMenuKey
+                return (
+                  <div
+                    key={c.id}
+                    onClick={() => openConversation(c.id)}
+                    className={`relative group flex items-start justify-between gap-1.5 rounded-lg p-2.5 cursor-pointer border transition ${
+                      activeConvId === c.id
+                        ? 'bg-slate-800 border-emerald-500/40 text-white'
+                        : 'border-transparent hover:bg-slate-800/50 text-slate-300'
+                    }`}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <MessageSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <p className="text-xs font-medium truncate">{c.title}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 mt-1 text-[10px] text-slate-400 font-mono">
+                        <span>{c.model}</span>
+                        {c.project_name && (
+                          <span className="px-1 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-800/50 truncate max-w-[100px]">
+                            {c.project_name}
+                          </span>
+                        )}
+                        {c.repository && (
+                          <span className="px-1 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 truncate max-w-[90px]">
+                            {c.repository}
+                          </span>
+                        )}
+                        {(!c.project_name && !c.repository && c.context_mode === 'global') && (
+                          <span className="text-emerald-400">Global</span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation()
+                        setOpenMenuKey(isCMenuOpen ? null : cMenuKey)
+                      }}
+                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700/60 shrink-0"
+                    >
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                    </button>
+
+                    {isCMenuOpen && (
+                      <div
+                        onClick={e => e.stopPropagation()}
+                        className="absolute right-1 top-8 z-30 w-36 rounded-lg border border-slate-700 bg-slate-950 shadow-xl py-1 text-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuKey(null)
+                            setRenameTargetConv(c)
+                            setRenameTitle(c.title)
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2"
+                        >
+                          <Pencil className="w-3 h-3 text-cyan-400" />
+                          <span>Rename</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuKey(null)
+                            handleDeleteConversation(c.id)
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-red-400 hover:bg-red-950/50 flex items-center gap-2"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
             )}
           </div>
         </div>
 
-        {/* Right Area: Toolbar + Messages + Input */}
+        {/* Right Area: Context Connection Toolbar + Messages + Input */}
         <div className="lg:col-span-9 rounded-xl border border-slate-800 bg-slate-900 flex flex-col min-h-0">
           {/* Chat Context Toolbar */}
-          <div className="p-3 border-b border-slate-800 bg-slate-900/80 flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
+          <div className="p-3 border-b border-slate-800 bg-slate-900/80 flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-1.5">
               <label className="text-[11px] text-slate-400 font-medium">Model:</label>
               <select
                 value={selectedModel}
                 onChange={e => setSelectedModel(e.target.value)}
                 disabled={streaming}
-                className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
               >
                 {availableModels.length === 0 ? (
-                  <option value={selectedModel}>{selectedModel} (belum terdeteksi)</option>
+                  <option value={selectedModel}>{selectedModel}</option>
                 ) : (
                   availableModels.map(m => (
                     <option key={m.name} value={m.name}>
@@ -743,47 +1319,99 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
               </select>
             </div>
 
-            <div className="flex items-center gap-2">
-              <Database className="w-3.5 h-3.5 text-cyan-400" />
-              <label className="text-[11px] text-slate-400 font-medium">Konteks DB:</label>
+            <div className="flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-emerald-400" />
+              <label className="text-[11px] text-slate-400 font-medium">Koneksi:</label>
               <select
-                value={selectedProjectId}
-                onChange={e => setSelectedProjectId(e.target.value)}
+                value={contextMode}
+                onChange={e => setContextMode(e.target.value as 'global' | 'linked' | 'none')}
                 disabled={streaming}
-                className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
               >
-                <option value="">Mode Umum (Tanpa DB)</option>
-                {projects.map(p => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name} ({p.db_name})
-                  </option>
-                ))}
+                <option value="global">Seluruh Database & Repo (Global)</option>
+                <option value="linked">Link Project DB / Repository</option>
+                <option value="none">Mode Umum (Tanpa DB)</option>
               </select>
-              {selectedProjectId && (
-                <>
-                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeSchema}
-                      onChange={e => setIncludeSchema(e.target.checked)}
-                      className="rounded border-slate-700 bg-slate-950 text-emerald-500"
-                    />
-                    <span>Sertakan Skema</span>
-                  </label>
+            </div>
+
+            {contextMode === 'linked' && (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5 text-cyan-400" />
+                  <select
+                    value={selectedProjectId}
+                    onChange={e => {
+                      const val = e.target.value
+                      setSelectedProjectId(val)
+                      const proj = projects.find(p => String(p.id) === val)
+                      if (proj?.repository && !selectedRepo) {
+                        setSelectedRepo(proj.repository)
+                      }
+                    }}
+                    disabled={streaming}
+                    className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 max-w-[180px]"
+                  >
+                    <option value="">-- Project DB --</option>
+                    {projects.map(p => (
+                      <option key={p.id} value={String(p.id)}>
+                        {p.name} ({p.db_name})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <GitBranch className="w-3.5 h-3.5 text-purple-400" />
+                  <select
+                    value={selectedRepo}
+                    onChange={e => {
+                      const val = e.target.value
+                      setSelectedRepo(val)
+                      const repoObj = repositories.find(r => r.name === val)
+                      if (repoObj?.linked_project?.id && !selectedProjectId) {
+                        setSelectedProjectId(String(repoObj.linked_project.id))
+                      }
+                    }}
+                    disabled={streaming}
+                    className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 max-w-[160px]"
+                  >
+                    <option value="">-- Repository --</option>
+                    {repositories.map(r => (
+                      <option key={r.name} value={r.name}>
+                        {r.name}{r.linked_project ? ` (→ ${r.linked_project.db_name})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {needsRepoLinkAction && (
                   <button
                     type="button"
-                    onClick={handleInspectSchema}
-                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 hover:bg-slate-800 px-2 py-1 text-[11px] text-cyan-300"
+                    onClick={handleLinkRepoToProject}
+                    disabled={linkingBusy}
+                    title={`Hubungkan repository "${selectedRepo}" ke project DB "${selectedProject?.name}" dan sync .env`}
+                    className="inline-flex items-center gap-1 rounded bg-purple-600/25 hover:bg-purple-600/40 border border-purple-500/50 px-2.5 py-1 text-[11px] font-medium text-purple-200"
                   >
-                    <Eye className="w-3 h-3" />
-                    <span>Skema</span>
+                    {linkingBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Link2 className="w-3 h-3" />}
+                    <span>Link Repo ↔ DB</span>
                   </button>
-                </>
-              )}
-            </div>
+                )}
+              </>
+            )}
+
+            {contextMode !== 'none' && (
+              <button
+                type="button"
+                onClick={handleInspectContext}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 hover:bg-slate-800 px-2 py-1 text-[11px] text-cyan-300 ml-auto"
+              >
+                <Eye className="w-3 h-3" />
+                <span>Lihat Konteks</span>
+              </button>
+            )}
           </div>
 
-          {/* Offline Notice */}
+          {/* Notices */}
           {!statusLoading && !status?.online && (
             <div className="mx-4 mt-3 p-3 rounded-lg border border-amber-800/70 bg-amber-950/40 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -791,11 +1419,10 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
                 <span className="font-mono">{status?.base_url}</span>.
                 {status?.local_disk_models && status.local_disk_models.length > 0 && (
                   <span className="ml-1">
-                    Model terdeteksi di disk:{' '}
+                    Model di disk:{' '}
                     <span className="font-mono text-emerald-300">
                       {status.local_disk_models.map(m => m.name).join(', ')}
-                    </span>
-                    .
+                    </span>.
                   </span>
                 )}
               </div>
@@ -811,6 +1438,15 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
             </div>
           )}
 
+          {successMsg && (
+            <div className="mx-4 mt-3 p-3 rounded-lg border border-emerald-800 bg-emerald-950/50 text-xs text-emerald-200 flex items-center justify-between gap-2">
+              <span>{successMsg}</span>
+              <button onClick={() => setSuccessMsg(null)} className="text-emerald-300 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="mx-4 mt-3 p-3 rounded-lg border border-red-900 bg-red-950/60 text-xs text-red-200 flex items-center justify-between gap-2">
               <span>{errorMsg}</span>
@@ -823,18 +1459,19 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
           {/* Chat Messages */}
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {messages.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto py-8">
+              <div className="h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto py-6">
                 <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mb-3">
                   <Sparkles className="w-6 h-6 text-emerald-400" />
                 </div>
                 <h3 className="text-base font-bold text-white">
-                  Ngobrol dengan Local LLM ({selectedModel})
+                  {activeWorkspace ? `${activeWorkspace.name} • ${selectedModel}` : `Local LLM (${selectedModel})`}
                 </h3>
-                <p className="text-xs text-slate-400 mt-1 max-w-md">
-                  Semua inferensi berjalan lokal melalui Ollama tanpa mengirim data database Anda ke cloud eksternal.
-                  {selectedProject
-                    ? ` Konteks tabel proyek "${selectedProject.name}" aktif — Anda bisa langsung meminta SQL atau analisis skema.`
-                    : ' Pilih proyek database di atas bila ingin AI membantu menulis & menguji query SQL secara read-only.'}
+                <p className="text-xs text-slate-400 mt-1 max-w-lg">
+                  {contextMode === 'global'
+                    ? `Terhubung ke seluruh database proyek (${projects.length} proyek) dan repository (${repositories.length} repo) yang Anda akses.`
+                    : contextMode === 'linked' && (selectedProject || selectedRepo)
+                      ? `Terhubung ke ${selectedProject ? `DB "${selectedProject.db_name}"` : ''}${selectedProject && selectedRepo ? ' & ' : ''}${selectedRepo ? `Repository "${selectedRepo}"` : ''}.`
+                      : 'Mode chat umum lokal via Ollama tanpa mengirimkan skema database.'}
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-6 w-full text-left">
@@ -890,26 +1527,45 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
                         const blockKey = `${m.id}-${bIdx}`
                         const isSql = b.lang === 'sql' || b.lang === 'pgsql' || b.lang === 'postgresql'
                         const sqlState = sqlResults[blockKey]
+                        const blockTargetProj =
+                          sqlBlockProject[blockKey] || selectedProjectId || (projects[0]?.id ? String(projects[0].id) : '')
 
                         return (
                           <div key={bIdx} className="rounded-lg border border-slate-800 bg-slate-900 overflow-hidden my-2">
-                            <div className="flex items-center justify-between px-3 py-1.5 bg-slate-800/70 border-b border-slate-800 text-[11px] font-mono text-slate-400">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/70 border-b border-slate-800 text-[11px] font-mono text-slate-400">
                               <span>{b.lang || 'code'}</span>
-                              <div className="flex items-center gap-2">
-                                {isSql && selectedProjectId && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRunSql(blockKey, b.value)}
-                                    disabled={sqlState?.loading}
-                                    className="inline-flex items-center gap-1 rounded bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-300"
-                                  >
-                                    {sqlState?.loading ? (
-                                      <Loader2 className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <Play className="w-3 h-3" />
+                              <div className="flex flex-wrap items-center gap-2">
+                                {isSql && projects.length > 0 && (
+                                  <>
+                                    {!selectedProjectId && (
+                                      <select
+                                        value={blockTargetProj}
+                                        onChange={e =>
+                                          setSqlBlockProject(prev => ({ ...prev, [blockKey]: e.target.value }))
+                                        }
+                                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-200"
+                                      >
+                                        {projects.map(p => (
+                                          <option key={p.id} value={String(p.id)}>
+                                            {p.db_name}
+                                          </option>
+                                        ))}
+                                      </select>
                                     )}
-                                    <span>Jalankan (Read-Only)</span>
-                                  </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRunSql(blockKey, b.value)}
+                                      disabled={sqlState?.loading}
+                                      className="inline-flex items-center gap-1 rounded bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-300"
+                                    >
+                                      {sqlState?.loading ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Play className="w-3 h-3" />
+                                      )}
+                                      <span>Jalankan (Read-Only)</span>
+                                    </button>
+                                  </>
                                 )}
                                 <button
                                   type="button"
@@ -934,7 +1590,6 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
                               <code>{b.value}</code>
                             </pre>
 
-                            {/* SQL Execution Output */}
                             {sqlState?.error && (
                               <div className="p-2.5 border-t border-red-900/60 bg-red-950/50 text-xs text-red-300">
                                 {sqlState.error}
@@ -1022,9 +1677,13 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
                   }
                 }}
                 placeholder={
-                  selectedProject
-                    ? `Tanyakan sesuatu atau minta query SQL untuk ${selectedProject.name}... (Enter untuk kirim, Shift+Enter baris baru)`
-                    : 'Ketik pesan untuk Local LLM Ollama... (Enter untuk kirim, Shift+Enter baris baru)'
+                  contextMode === 'global'
+                    ? 'Tanya apa saja tentang seluruh database, tabel, & repository... (Enter kirim, Shift+Enter baris baru)'
+                    : selectedProject
+                      ? `Tanya atau minta SQL untuk ${selectedProject.name} (${selectedProject.db_name})...`
+                      : selectedRepo
+                        ? `Tanya tentang repository ${selectedRepo}...`
+                        : 'Ketik pesan untuk Local LLM Ollama...'
                 }
                 disabled={streaming}
                 className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 resize-none"
@@ -1054,6 +1713,403 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         </div>
       </div>
 
+      {/* Modal: + New Project / Edit Project (ChatGPT-style + Create Real PG DB Project) */}
+      {showProjectModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="w-5 h-5 text-cyan-400" />
+                <h3 className="font-bold text-white">
+                  {editingWorkspace ? `Edit Project: ${editingWorkspace.name}` : 'New Project (Ollama & Database)'}
+                </h3>
+              </div>
+              <button onClick={() => setShowProjectModal(false)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {!editingWorkspace && canManageProjects && (
+              <div className="grid grid-cols-2 gap-2 p-1 rounded-lg bg-slate-950 border border-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setProjectModalTab('workspace')}
+                  className={`py-1.5 px-3 rounded-md font-medium transition ${
+                    projectModalTab === 'workspace' ? 'bg-slate-800 text-cyan-300' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Link Project / Repo yang Ada
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProjectModalTab('new_db')}
+                  className={`py-1.5 px-3 rounded-md font-medium transition ${
+                    projectModalTab === 'new_db' ? 'bg-slate-800 text-emerald-300' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  + Buat Project DB PostgreSQL Baru
+                </button>
+              </div>
+            )}
+
+            {projectModalTab === 'workspace' ? (
+              <form onSubmit={handleSaveWorkspace} className="space-y-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Nama Project</label>
+                  <input
+                    required
+                    value={wsForm.name}
+                    onChange={e => setWsForm({ ...wsForm, name: e.target.value })}
+                    placeholder="Contoh: Analitik SmartRoom / Proyek IoT"
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Mode Koneksi Konteks</label>
+                  <select
+                    value={wsForm.context_mode}
+                    onChange={e => setWsForm({ ...wsForm, context_mode: e.target.value as any })}
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  >
+                    <option value="global">Global — Terhubung ke Seluruh Database & Repository</option>
+                    <option value="linked">Linked — Hubungkan ke Project DB &/atau Repository Tertentu</option>
+                    <option value="none">Umum — Tanpa Konteks Database</option>
+                  </select>
+                </div>
+
+                {wsForm.context_mode === 'linked' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg border border-slate-800 bg-slate-950">
+                    <div>
+                      <label className="block text-[11px] font-medium text-cyan-300 mb-1">
+                        Hubungkan ke Project DB
+                      </label>
+                      <select
+                        value={wsForm.project_id}
+                        onChange={e => {
+                          const val = e.target.value
+                          const proj = projects.find(p => String(p.id) === val)
+                          setWsForm(prev => ({
+                            ...prev,
+                            project_id: val,
+                            repository: prev.repository || proj?.repository || ''
+                          }))
+                        }}
+                        className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
+                      >
+                        <option value="">(Tidak pilih DB)</option>
+                        {projects.map(p => (
+                          <option key={p.id} value={String(p.id)}>
+                            {p.name} ({p.db_name})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-purple-300 mb-1">
+                        Hubungkan ke Repository
+                      </label>
+                      <select
+                        value={wsForm.repository}
+                        onChange={e => {
+                          const val = e.target.value
+                          const repoObj = repositories.find(r => r.name === val)
+                          setWsForm(prev => ({
+                            ...prev,
+                            repository: val,
+                            project_id: prev.project_id || (repoObj?.linked_project?.id ? String(repoObj.linked_project.id) : '')
+                          }))
+                        }}
+                        className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-white"
+                      >
+                        <option value="">(Tidak pilih Repo)</option>
+                        {repositories.map(r => (
+                          <option key={r.name} value={r.name}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Model Default Project</label>
+                  <select
+                    value={wsForm.model}
+                    onChange={e => setWsForm({ ...wsForm, model: e.target.value })}
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  >
+                    {availableModels.length === 0 ? (
+                      <option value={wsForm.model || 'qwen2.5:1.5b'}>{wsForm.model || 'qwen2.5:1.5b'}</option>
+                    ) : (
+                      availableModels.map(m => (
+                        <option key={m.name} value={m.name}>
+                          {m.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">
+                    Custom Instructions (ala ChatGPT Project)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={wsForm.system_prompt}
+                    onChange={e => setWsForm({ ...wsForm, system_prompt: e.target.value })}
+                    placeholder="Opsional: instruksi khusus untuk semua chat di dalam project ini..."
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowProjectModal(false)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={projectModalBusy}
+                    className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-50"
+                  >
+                    {projectModalBusy ? 'Menyimpan...' : editingWorkspace ? 'Simpan Perubahan' : 'Buat Project'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleCreateRealDbProject} className="space-y-3 text-xs">
+                <div className="p-2.5 rounded-lg border border-emerald-800/60 bg-emerald-950/30 text-[11px] text-emerald-200">
+                  Membuat database PostgreSQL + role baru di server sekaligus membuat Project Workspace di sidebar Ollama.
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Nama Project</label>
+                    <input
+                      required
+                      value={newDbForm.name}
+                      onChange={e => {
+                        const val = e.target.value
+                        setNewDbForm(prev => ({
+                          ...prev,
+                          name: val,
+                          slug: toSlug(val),
+                          db_name: toPgIdent(val) ? `${toPgIdent(val)}_db` : '',
+                          db_user: toPgIdent(val) ? `${toPgIdent(val)}_usr` : ''
+                        }))
+                      }}
+                      placeholder="Contoh: Smart Sensor Hub"
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Slug</label>
+                    <input
+                      required
+                      pattern="^[a-z][a-z0-9-]{2,40}$"
+                      value={newDbForm.slug}
+                      onChange={e => setNewDbForm({ ...newDbForm, slug: e.target.value })}
+                      placeholder="smart-sensor-hub"
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Nama Database (PostgreSQL)</label>
+                    <input
+                      required
+                      pattern="^[a-z][a-z0-9_]{2,40}$"
+                      value={newDbForm.db_name}
+                      onChange={e => setNewDbForm({ ...newDbForm, db_name: e.target.value })}
+                      placeholder="smart_sensor_db"
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">User DB</label>
+                    <input
+                      required
+                      pattern="^[a-z][a-z0-9_]{2,40}$"
+                      value={newDbForm.db_user}
+                      onChange={e => setNewDbForm({ ...newDbForm, db_user: e.target.value })}
+                      placeholder="smart_sensor_usr"
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Template Skema</label>
+                    <select
+                      value={newDbForm.template_id}
+                      onChange={e => setNewDbForm({ ...newDbForm, template_id: e.target.value })}
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                    >
+                      {templates.map(t => (
+                        <option key={t.id} value={String(t.id)}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Hubungkan Repository (Opsional)</label>
+                    <select
+                      value={newDbForm.repository}
+                      onChange={e => setNewDbForm({ ...newDbForm, repository: e.target.value })}
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                    >
+                      <option value="">(Tanpa Repository)</option>
+                      {repositories.map(r => (
+                        <option key={r.name} value={r.name}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Deskripsi (Opsional)</label>
+                  <input
+                    value={newDbForm.description}
+                    onChange={e => setNewDbForm({ ...newDbForm, description: e.target.value })}
+                    placeholder="Catatan singkat proyek..."
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowProjectModal(false)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={projectModalBusy}
+                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-50"
+                  >
+                    {projectModalBusy ? 'Membuat Database...' : 'Buat DB & Project AI'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Delete Project (ChatGPT-style + Optional Real DB Project Delete) */}
+      {deleteTargetWs && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmDeleteWorkspace}
+            className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="font-bold text-red-400 text-sm">Delete Project "{deleteTargetWs.name}"?</h3>
+              <button type="button" onClick={() => setDeleteTargetWs(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-slate-300 leading-relaxed">
+              Tindakan ini akan menghapus project workspace beserta seluruh riwayat percakapan di dalamnya.
+            </p>
+
+            {deleteTargetWs.project_id && canManageProjects && (
+              <div className="p-3 rounded-lg border border-red-900/60 bg-red-950/30 space-y-2">
+                <label className="flex items-start gap-2 cursor-pointer text-red-200">
+                  <input
+                    type="checkbox"
+                    checked={alsoDeleteDbProject}
+                    onChange={e => {
+                      setAlsoDeleteDbProject(e.target.checked)
+                      setDeleteConfirmText('')
+                    }}
+                    className="mt-0.5 rounded border-red-700 bg-slate-950 text-red-500"
+                  />
+                  <span>
+                    <strong>Hapus juga Project Database PostgreSQL</strong> (
+                    <span className="font-mono text-red-300">{deleteTargetWs.project_db_name}</span>) beserta seluruh tabel & datanya dari server!
+                  </span>
+                </label>
+
+                {alsoDeleteDbProject && (
+                  <div>
+                    <label className="block text-[11px] text-red-300 mb-1">
+                      Ketik <span className="font-mono font-bold">{deleteTargetWs.project_slug || deleteTargetWs.project_db_name}</span> untuk konfirmasi:
+                    </label>
+                    <input
+                      required
+                      value={deleteConfirmText}
+                      onChange={e => setDeleteConfirmText(e.target.value)}
+                      placeholder={deleteTargetWs.project_slug || deleteTargetWs.project_db_name || ''}
+                      className="w-full rounded-md border border-red-800 bg-slate-950 px-2.5 py-1.5 text-white font-mono"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setDeleteTargetWs(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deletingProject ||
+                  (alsoDeleteDbProject &&
+                    deleteConfirmText !== (deleteTargetWs.project_slug || deleteTargetWs.project_db_name || ''))
+                }
+                className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium disabled:opacity-50"
+              >
+                {deletingProject ? 'Menghapus...' : 'Delete Project'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Rename Chat */}
+      {renameTargetConv && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleRenameConversation}
+            className="w-full max-w-sm rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3 text-xs"
+          >
+            <h3 className="font-bold text-white text-sm">Ganti Nama Chat</h3>
+            <input
+              required
+              value={renameTitle}
+              onChange={e => setRenameTitle(e.target.value)}
+              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTargetConv(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-300"
+              >
+                Batal
+              </button>
+              <button type="submit" className="px-4 py-1.5 rounded-lg bg-emerald-600 text-white font-medium">
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Modal: Model Manager */}
       {showModelsModal && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
@@ -1068,7 +2124,6 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
               </button>
             </div>
 
-            {/* Installed models */}
             <div>
               <p className="text-xs font-semibold text-slate-300 mb-2">Model Terpasang ({availableModels.length})</p>
               {availableModels.length === 0 ? (
@@ -1148,7 +2203,6 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
               </div>
             )}
 
-            {/* Pull new model */}
             {canManageOllama && (
               <div className="border-t border-slate-800 pt-4 space-y-3">
                 <p className="text-xs font-semibold text-slate-300">Unduh Model Baru (ollama pull)</p>
@@ -1240,7 +2294,7 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
                     className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Default lokal: http://127.0.0.1:11434 (atau arahkan ke node GPU lain di jaringan LAN/Tailscale).
+                    Default lokal: http://127.0.0.1:11434 (atau arahkan ke node GPU lain di LAN/Tailscale).
                   </p>
                 </div>
 
@@ -1258,6 +2312,16 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
             )}
 
             <div className="space-y-3">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeSchema}
+                  onChange={e => setIncludeSchema(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-950 text-emerald-500"
+                />
+                <span>Sertakan konteks skema database / repository secara otomatis</span>
+              </label>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">
@@ -1334,25 +2398,25 @@ export default function LocalLlmChat({ api, xsrf, apiBase, currentUser }: Props)
         </div>
       )}
 
-      {/* Modal: Schema Preview */}
-      {showSchemaModal && (
+      {/* Modal: Context Preview (Global / DB / Repo) */}
+      {showContextModal && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="w-full max-w-2xl rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3 max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <h3 className="font-bold text-white text-sm">
-                Konteks Skema Database yang Dikirim ke LLM
+                Konteks Database & Repository yang Terhubung ke Ollama
               </h3>
-              <button onClick={() => setShowSchemaModal(false)} className="text-slate-400 hover:text-white">
+              <button onClick={() => setShowContextModal(false)} className="text-slate-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {schemaLoading ? (
+            {contextLoading ? (
               <div className="py-8 flex items-center justify-center text-xs text-slate-400 gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" /> Membaca skema PostgreSQL...
+                <Loader2 className="w-4 h-4 animate-spin" /> Memuat konteks database & repository...
               </div>
             ) : (
               <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-200 whitespace-pre-wrap">
-                {schemaPreview?.schema_text || '(Kosong)'}
+                {contextPreviewText || '(Kosong)'}
               </pre>
             )}
           </div>
